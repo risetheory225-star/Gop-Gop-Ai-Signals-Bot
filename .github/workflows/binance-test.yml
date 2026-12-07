@@ -1,0 +1,14 @@
+name: Binance Connection Test
+on: workflow_dispatch
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test Gold and Bitcoin data
+        run: |
+          for symbol in XAUUSDT BTCUSDT; do
+            echo "Checking $symbol"
+            curl -fsS --max-time 20 "https://fapi.binance.com/fapi/v1/klines?symbol=$symbol&interval=15m&limit=2"
+            echo
+          done
