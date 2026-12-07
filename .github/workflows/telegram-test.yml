@@ -1,0 +1,44 @@
+name: Telegram Test
+on: workflow_dispatch
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Telegram test message
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          PAIR_CODE: ${{ secrets.TELEGRAM_PAIR_CODE }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode
+          from urllib.request import urlopen
+
+          token = os.environ["BOT_TOKEN"]
+          code = os.environ["PAIR_CODE"]
+          if not token or not code:
+              raise SystemExit("GitHub mein dono secrets add karo.")
+
+          def telegram(method, **fields):
+              url = f"https://api.telegram.org/bot{token}/{method}"
+              try:
+                  with urlopen(url, urlencode(fields).encode(), timeout=20) as response:
+                      return json.load(response)["result"]
+              except HTTPError as error:
+                  raise SystemExit(f"Telegram HTTP error {error.code}")
+              except (URLError, TimeoutError):
+                  raise SystemExit("GitHub se Telegram connect nahi hua.")
+
+          for update in reversed(telegram("getUpdates", limit=100)):
+              message = update.get("message", {})
+              chat = message.get("chat", {})
+              if chat.get("type") == "private" and message.get("text") == code:
+                  telegram("sendMessage", chat_id=chat["id"], text="GitHub se Telegram test OK!")
+                  print("Telegram message sent.")
+                  break
+          else:
+              raise SystemExit("Apne Telegram bot ko wahi pair code bhejo jo GitHub secret mein save hai.")
+          PY
