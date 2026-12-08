@@ -1,9 +1,5 @@
 name: Crypto Scanner
-on:
-  workflow_dispatch:
-  push:
-    branches: [main]
-    paths: [.github/workflows/crypto-scanner.yml]
+on: workflow_dispatch
 
 jobs:
   scan:
