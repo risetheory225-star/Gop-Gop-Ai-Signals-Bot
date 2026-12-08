@@ -51,13 +51,13 @@ def read_candles(rows):
     return sorted(candles.values(), key=lambda candle: candle.timestamp)
 
 
-def archived_candles(symbol, periods, frequency):
+def archived_candles(symbol, periods, frequency, interval="1h"):
     result = {}
     for period in periods:
-        filename = f"{symbol}-1h-{period}"
+        filename = f"{symbol}-{interval}-{period}"
         symbol_path = urllib.parse.quote(symbol, safe="")
         file_path = urllib.parse.quote(filename, safe="")
-        url = f"{ARCHIVE}/{frequency}/klines/{symbol_path}/1h/{file_path}.zip"
+        url = f"{ARCHIVE}/{frequency}/klines/{symbol_path}/{interval}/{file_path}.zip"
         try:
             with urllib.request.urlopen(url, timeout=20) as response:
                 data = response.read()
