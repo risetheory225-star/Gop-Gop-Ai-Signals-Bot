@@ -18,7 +18,7 @@ from live_scanner import (
     COIN_M_MARKET, GROUP_SIZE, MARKET, connect_db, discover_symbols, paper_report, paper_snapshot,
     parse_closed, probe, settle_paper,
 )
-from strategy_scanner import ContextBook, intraday_session_day
+from strategy_scanner import ContextBook, pakistan_day
 from walk_forward import AUDIT_MIN_RELATIVE_VOLUME, DAY, SWING_LOOKBACK
 from gold_spot import spot_status
 
@@ -180,7 +180,7 @@ async def run(args):
             db.execute("DELETE FROM hourly_candle WHERE timestamp<?",
                        (target - (SWING_LOOKBACK + 48) * HOUR,))
         settle_paper(db, target, "rolling_swing")
-        session = intraday_session_day(target)
+        session = pakistan_day(target)
         report = {
             "mode": "forward paper only",
             "strategy": "rolling_swing",
@@ -193,9 +193,7 @@ async def run(args):
             "hourly_archive_rows_loaded": archived_count,
             "paper": paper_report(db),
         }
-        if session is None:
-            report["status"] = "history_collection_outside_signal_session"
-        elif not live_rows:
+        if not live_rows:
             report["status"] = "no_live_closed_candles"
         else:
             result = paper_snapshot(db, symbols, target, ContextBook(), "rolling_swing", session)

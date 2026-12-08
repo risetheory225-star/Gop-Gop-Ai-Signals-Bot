@@ -189,10 +189,11 @@ def funding_cost(bars, candidate, exit_idx, funding, entry_delay=0):
     return cost
 
 
-def observations(data, rates, context, friction, stress, variant, hold, entry_delay, intraday=False):
+def observations(data, rates, context, friction, stress, variant, hold, entry_delay, intraday=False,
+                 rolling_swing=False):
     def setup_detector(symbol, bars, index):
         if variant == "swing":
-            return swing_at(symbol, bars, index, context, rolling=intraday)
+            return swing_at(symbol, bars, index, context, rolling=intraday or rolling_swing)
         return setup_at(symbol, bars, index, context)
     warmup = SWING_LOOKBACK if variant == "swing" else WARMUP
     rows = []
@@ -314,10 +315,11 @@ def select_threshold(validation, estimate, session_key=pakistan_day, daily_cap=D
 
 
 def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, intraday=False,
-             volume_check=False, daily_cap=DAILY_CAP):
+             volume_check=False, daily_cap=DAILY_CAP, rolling_swing=False):
     hold = SWING_HOLD if variant == "swing" else HOLD
     buffer = (hold + entry_delay) * HOUR
-    rows = observations(data, rates, context, friction, stress, variant, hold, entry_delay, intraday)
+    rows = observations(data, rates, context, friction, stress, variant, hold, entry_delay,
+                        intraday, rolling_swing)
     session_key = intraday_session_day if intraday else pakistan_day
     start = max(bars[0].timestamp for bars in data.values())
     end = min(bars[-1].timestamp for bars in data.values()) + HOUR
@@ -385,6 +387,7 @@ def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, int
         "daily_zone": "Asia/Karachi",
         "daily_cap": daily_cap,
         "intraday_noon_to_midnight": intraday,
+        "rolling_swing": variant == "swing" and (intraday or rolling_swing),
         "folds": folds,
         "rules": report(baseline_fills, baseline_daily),
         "rules_stress": report(baseline_fills, baseline_daily, stress=True),
@@ -416,11 +419,15 @@ def main():
     parser.add_argument("--variant", choices=("hourly", "swing"), default="hourly")
     parser.add_argument("--entry-delay-hours", type=int, choices=range(0, 25), default=0)
     parser.add_argument("--intraday", action="store_true", help="Use noon through midnight PKT close times")
+    parser.add_argument("--rolling-swing", action="store_true",
+                        help="Use rolling swing rules at every eligible hourly close")
     parser.add_argument("--volume-check", action="store_true",
                         help="Compare a preset 1.4x-volume filter on the same held-out windows")
     parser.add_argument("--uncapped", action="store_true",
                         help="Test all qualifying setups with one open position per symbol")
     args = parser.parse_args()
+    if args.rolling_swing and args.variant != "swing":
+        parser.error("--rolling-swing requires --variant swing")
     if not all(valid_symbol(symbol) for symbol in args.symbols):
         parser.error("invalid symbol")
     if not all(math.isfinite(n) and n >= 0 for n in (args.cost_bps, args.stress_bps)):
@@ -449,7 +456,7 @@ def main():
         result = evaluate(data, rates, ContextBook(args.context),
                           args.cost_bps / 10_000, args.stress_bps / 10_000,
                           args.variant, args.entry_delay_hours, args.intraday,
-                          args.volume_check, None if args.uncapped else DAILY_CAP)
+                          args.volume_check, None if args.uncapped else DAILY_CAP, args.rolling_swing)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"Backtest: {error}\n")
     print(json.dumps(result, indent=2))

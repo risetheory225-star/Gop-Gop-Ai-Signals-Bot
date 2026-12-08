@@ -19,7 +19,7 @@ from live_scanner import ENTRY_DELAY_HOURS, connect_db
 from strategy_scanner import LOCAL_ZONE
 
 ANNOUNCEMENT = """PAPER ALERTS UPDATE
-Pakistan time: 12 PM se 12 AM tak.
+24/7: har hourly candle close par scan hoga.
 Gold aur crypto ke sab qualified Long/Short setups aayenge.
 Daily alert limit hata di gayi hai.
 Paper trade close hone par simulated profit ya loss ka update aayega.
@@ -90,7 +90,7 @@ def recipient(db, token, pair):
 
 def pending_messages(db, announce):
     if announce:
-        yield "paper-alerts-uncapped-v2", ANNOUNCEMENT
+        yield "paper-alerts-24h-v3", ANNOUNCEMENT
 
     for symbol, at, direction, close, stop in db.execute("""
         SELECT symbol,candle_end,side,close,stop FROM paper_signal s
