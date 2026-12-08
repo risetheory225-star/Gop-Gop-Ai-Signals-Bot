@@ -7,9 +7,6 @@ on:
         description: Verify public market data without starting a paper scan
         type: boolean
         default: true
-  push:
-    branches: [main]
-    paths: [.github/workflows/intraday-paper.yml]
   schedule:
     - cron: '43 * * * *'
 
