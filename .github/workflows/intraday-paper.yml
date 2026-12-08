@@ -7,9 +7,8 @@ on:
         description: Verify public market data without starting a paper scan
         type: boolean
         default: true
-  push:
-    branches: [main]
-    paths: [.github/workflows/intraday-paper.yml]
+  schedule:
+    - cron: '43 * * * *'
 
 permissions:
   contents: read
@@ -38,10 +37,9 @@ jobs:
       - name: Capture hourly candles or verify the market connection
         env:
           CHECK_ONLY: ${{ inputs.check_only }}
-          RUN_EVENT: ${{ github.event_name }}
         run: |
           mkdir -p intraday_state
-          if [ "$RUN_EVENT" = push ] || [ "$CHECK_ONLY" = true ]; then
+          if [ "$CHECK_ONLY" = true ]; then
             .venv/bin/python intraday_paper.py --check
           else
             .venv/bin/python intraday_paper.py
