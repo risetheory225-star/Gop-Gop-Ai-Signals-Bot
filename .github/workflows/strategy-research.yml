@@ -2,6 +2,9 @@ name: Strategy Research
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/strategy-research.yml]
 
 permissions:
   contents: read
@@ -20,26 +23,22 @@ jobs:
           python3 strategy_scanner.py rank
   live-feed-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
-      - name: Check official Binance Futures candle stream
-        shell: bash
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check both Futures markets and Gold perpetual
         run: |
-          probe_dir="$(mktemp -d)"
-          trap 'rm -rf "$probe_dir"' EXIT
-          if ! curl --silent --show-error --http1.1 --max-time 12 \
-            --dump-header "$probe_dir/headers" --output "$probe_dir/body" \
-            -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
-            -H 'Sec-WebSocket-Version: 13' \
-            -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
-            'https://fstream.binance.com/market/ws/btcusdt@kline_1m'; then
-            printf '%s\n' 'The probe window ended or the connection closed.'
-          fi
-          awk '/^HTTP\// { print }' "$probe_dir/headers"
-          if grep -Eq '^HTTP/[0-9.]+ 101' "$probe_dir/headers" &&
-             grep -aEq '"e"[[:space:]]*:[[:space:]]*"kline"' "$probe_dir/body"; then
-            printf '%s\n' 'Verified a live Binance Futures candle event.'
-          else
-            printf '%s\n' 'Live candle feed was not verified on this runner.'
-            exit 1
-          fi
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check 'websockets==16.0'
+          .venv/bin/python intraday_paper.py --check | tee "$RUNNER_TEMP/market-check.json"
+          .venv/bin/python - "$RUNNER_TEMP/market-check.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1]) as result:
+              verified = set(json.load(result)["streams_verified"])
+          required = {"BTCUSDT", "BTCUSD_PERP", "XAUUSDT"}
+          if not required <= verified:
+              raise SystemExit(f"Streams still unverified: {sorted(required - verified)}")
+          PY
