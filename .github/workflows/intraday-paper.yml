@@ -31,7 +31,6 @@ jobs:
           key: intraday-paper-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: intraday-paper-v1-
       - name: Install paper scanner dependencies
-        id: runtime
         run: |
           python3 -m venv .venv
           .venv/bin/python -m pip install --disable-pip-version-check 'websockets==16.0' 'cryptography==50.0.0'
@@ -46,13 +45,6 @@ jobs:
           else
             .venv/bin/python intraday_paper.py
           fi
-      - name: Send paper updates to Telegram
-        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && inputs.check_only != true }}
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_PAIR_CODE: ${{ secrets.TELEGRAM_PAIR_CODE }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: .venv/bin/python paper_telegram.py
       - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         if: always() && hashFiles('intraday_state/paper.sqlite') != ''
         with:
