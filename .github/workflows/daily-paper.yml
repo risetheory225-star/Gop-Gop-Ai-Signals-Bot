@@ -7,9 +7,8 @@ on:
         description: Verify data access and warm up archive history
         type: boolean
         default: true
-  push:
-    branches: [main]
-    paths: [.github/workflows/daily-paper.yml]
+  schedule:
+    - cron: '40 23 * * *'
 
 permissions:
   contents: read
@@ -37,11 +36,10 @@ jobs:
           .venv/bin/python -m pip install --disable-pip-version-check 'websockets==16.0'
       - name: Check or run paper scanner
         env:
-          RUN_EVENT: ${{ github.event_name }}
           CHECK_ONLY: ${{ inputs.check_only }}
         run: |
           mkdir -p paper_state
-          if [ "$RUN_EVENT" = push ] || [ "$CHECK_ONLY" = true ]; then
+          if [ "$CHECK_ONLY" = true ]; then
             .venv/bin/python daily_paper.py --check
           else
             .venv/bin/python daily_paper.py
