@@ -18,7 +18,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from crypto_scanner import HOLD, HOUR, Candle, Setup, contiguous, metrics, simulate, valid_symbol
 from strategy_scanner import DAILY_CAP, WARMUP, ContextBook, find_candidate, pakistan_day, rank_candidates
-from walk_forward import SWING_HOLD, SWING_LOOKBACK, setup_at, swing_at
+from walk_forward import SWING_HOLD, SWING_LOOKBACK, swing_at
 
 MARKET = "wss://fstream.binance.com/market"
 MARKS = f"{MARKET}/ws/!markPrice@arr"
@@ -130,7 +130,7 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly", session_da
             WHERE o.day IS NULL
         """)
     }
-    lookback = SWING_LOOKBACK if variant == "swing" else WARMUP + 1
+    lookback = SWING_LOOKBACK if variant in {"swing", "rolling_swing"} else WARMUP + 1
     first = closed_at - lookback * HOUR
     last = closed_at - HOUR
     ready = 0
@@ -146,11 +146,8 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly", session_da
         ready += 1
         if symbol not in already_selected and symbol not in pending:
             bars = [Candle(*row) for row in rows]
-            if variant == "swing":
-                setup = swing_at(symbol, bars, len(bars) - 1, context)
-                candidate = setup[0] if setup is not None else None
-            elif variant == "intraday":
-                setup = setup_at(symbol, bars, len(bars) - 1, context)
+            if variant in {"swing", "rolling_swing"}:
+                setup = swing_at(symbol, bars, len(bars) - 1, context, rolling=variant == "rolling_swing")
                 candidate = setup[0] if setup is not None else None
             else:
                 candidate = find_candidate(symbol, bars, len(bars) - 1, context)
@@ -186,7 +183,7 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly", session_da
 
 
 def settle_paper(db, as_of, variant):
-    hold = SWING_HOLD if variant == "swing" else HOLD
+    hold = SWING_HOLD if variant in {"swing", "rolling_swing"} else HOLD
     pendings = db.execute("""
         SELECT s.day,s.symbol,s.candle_end,s.side,s.stop FROM paper_signal s
         LEFT JOIN paper_outcome o ON o.day=s.day AND o.symbol=s.symbol
