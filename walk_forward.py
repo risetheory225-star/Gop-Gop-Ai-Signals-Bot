@@ -153,8 +153,8 @@ def swing_at(symbol, bars, index, context):
                      features, ("daily_trend_breakout",)), 1.0
 
 
-def funding_cost(bars, candidate, exit_idx, funding):
-    entry_idx = candidate.index + 1
+def funding_cost(bars, candidate, exit_idx, funding, entry_delay=0):
+    entry_idx = candidate.index + 1 + entry_delay
     entry = bars[entry_idx]
     risk = candidate.side * (entry.open - candidate.stop)
     cost = 0.0
@@ -164,13 +164,13 @@ def funding_cost(bars, candidate, exit_idx, funding):
     return cost
 
 
-def observations(data, rates, context, friction, stress, variant, hold):
+def observations(data, rates, context, friction, stress, variant, hold, entry_delay):
     setup_detector = swing_at if variant == "swing" else setup_at
     warmup = SWING_LOOKBACK if variant == "swing" else WARMUP
     rows = []
     for symbol, bars in data.items():
         funding = rates.get(symbol)
-        for index in range(warmup, len(bars) - hold):
+        for index in range(warmup, len(bars) - hold - entry_delay):
             selected = setup_detector(symbol, bars, index, context)
             if selected is None:
                 continue
@@ -183,13 +183,13 @@ def observations(data, rates, context, friction, stress, variant, hold):
                 float(rate is not None), candidate.rule_score,
             )
             setup = Setup(candidate.side, candidate.stop, candidate.features)
-            simulated = simulate(bars, index, setup, friction, hold=hold)
-            stressed = simulate(bars, index, setup, stress, hold=hold)
+            simulated = simulate(bars, index, setup, friction, hold=hold, entry_delay=entry_delay)
+            stressed = simulate(bars, index, setup, stress, hold=hold, entry_delay=entry_delay)
             if simulated is None or stressed is None:
                 rows.append(Observation(candidate, features, None, None, None))
                 continue
             exit_idx, net = simulated
-            cost = funding_cost(bars, candidate, exit_idx, funding) if funding else 0.0
+            cost = funding_cost(bars, candidate, exit_idx, funding, entry_delay) if funding else 0.0
             rows.append(Observation(candidate, features, bars[exit_idx].timestamp + HOUR,
                                     net - cost, stressed[1] - cost))
     return sorted(rows, key=lambda row: (row.candidate.at, row.candidate.symbol))
@@ -274,9 +274,10 @@ def select_threshold(validation, estimate):
     return max(choices)[1] if choices else None
 
 
-def evaluate(data, rates, context, friction, stress, variant):
+def evaluate(data, rates, context, friction, stress, variant, entry_delay=0):
     hold = SWING_HOLD if variant == "swing" else HOLD
-    rows = observations(data, rates, context, friction, stress, variant, hold)
+    buffer = (hold + entry_delay) * HOUR
+    rows = observations(data, rates, context, friction, stress, variant, hold, entry_delay)
     start = max(bars[0].timestamp for bars in data.values())
     end = min(bars[-1].timestamp for bars in data.values()) + HOUR
     test = start + (365 + 60) * DAY
@@ -291,8 +292,8 @@ def evaluate(data, rates, context, friction, stress, variant):
             row for row in rows if training_start <= row.candidate.at < validation_start
             and row.exit_at is not None and row.exit_at < validation_start
         ]
-        validation = [row for row in rows if validation_start <= row.candidate.at < test - hold * HOUR]
-        evaluation = [row for row in rows if test <= row.candidate.at < stop - hold * HOUR]
+        validation = [row for row in rows if validation_start <= row.candidate.at < test - buffer]
+        evaluation = [row for row in rows if test <= row.candidate.at < stop - buffer]
         weights = ridge(training)
         cutoff = None
         if weights is not None:
@@ -317,6 +318,7 @@ def evaluate(data, rates, context, friction, stress, variant):
     return {
         "variant": variant,
         "maximum_hold_hours": hold,
+        "entry_delay_hours": entry_delay,
         "coverage_utc": [utc(start), utc(end)],
         "symbols": sorted(data),
         "funding_symbols": sorted(rates),
@@ -347,6 +349,7 @@ def main():
     parser.add_argument("--cost-bps", type=float, default=8)
     parser.add_argument("--stress-bps", type=float, default=12)
     parser.add_argument("--variant", choices=("hourly", "swing"), default="hourly")
+    parser.add_argument("--entry-delay-hours", type=int, choices=range(0, 25), default=0)
     args = parser.parse_args()
     if not all(valid_symbol(symbol) for symbol in args.symbols):
         parser.error("invalid symbol")
@@ -374,7 +377,8 @@ def main():
                         or any(b - a > DAY for a, b in zip(relevant, relevant[1:]))):
                     raise ValueError(f"incomplete funding history for {symbol}")
         result = evaluate(data, rates, ContextBook(args.context),
-                          args.cost_bps / 10_000, args.stress_bps / 10_000, args.variant)
+                          args.cost_bps / 10_000, args.stress_bps / 10_000,
+                          args.variant, args.entry_delay_hours)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"Backtest: {error}\n")
     print(json.dumps(result, indent=2))
