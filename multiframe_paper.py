@@ -17,16 +17,23 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 from crypto_scanner import HOUR, Candle, coin_m_symbol
 from intraday_paper import market_universe
 from live_scanner import COIN_M_MARKET, MARKET, PAPER_COST_BPS
-from paper_telegram import market_label, message_batches, pkt, recipient, telegram
-from strategy_scanner import ContextBook, rank_candidates
+from paper_telegram import market_label, pkt, recipient, telegram
+from strategy_scanner import ContextBook
 from walk_forward import AUDIT_MIN_RELATIVE_VOLUME, DAY, RELATIVE_VOLUME_INDEX, swing_daily
 
 MINUTE = 60_000
 WEEK = 7 * DAY
 MONDAY = 4 * DAY  # 1970-01-05 00:00 UTC
+PKT_OFFSET = 5 * HOUR
+DAILY_LIMIT = 10
+ALERT_WINDOW = DAY // DAILY_LIMIT
+RANK_DELAY = 20_000
+ENTRY_TTL = 15 * MINUTE
+MIN_SCORE = 0.72
+SIDE_COST = PAPER_COST_BPS / 10_000
 BASE = {"1m": MINUTE, "1h": HOUR, "1d": DAY}
 FORMATS = {
-    "1m": ("1m", 1), "2m": ("1m", 2), "5m": ("1m", 5),
+    "1m": ("1m", 1), "2m": ("1m", 2), "3m": ("1m", 3), "5m": ("1m", 5),
     "10m": ("1m", 10), "15m": ("1m", 15), "30m": ("1m", 30),
     "1h": ("1h", 1), "2h": ("1h", 2), "3h": ("1h", 3),
     "4h": ("1h", 4), "6h": ("1h", 6), "1d": ("1d", 1),
@@ -35,7 +42,6 @@ FORMATS = {
 LOOKBACK = 12
 SEED_LIMIT = {"1m": 390, "1h": 90, "1d": 98}
 VERIFY_SYMBOLS = {"BTCUSDT", "BTCUSD_PERP", "XAUUSDT"}
-READY_EVENT = "private-telegram-ready-v1"
 
 
 def open_db(path):
@@ -60,6 +66,20 @@ def open_db(path):
         CREATE TABLE IF NOT EXISTS mtf_outbox (id TEXT PRIMARY KEY, body TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS telegram_recipient (
             slot INTEGER PRIMARY KEY CHECK (slot=1), sealed_id BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS mtf_candidate (
+            closed INTEGER NOT NULL, symbol TEXT NOT NULL, frame TEXT NOT NULL,
+            side INTEGER NOT NULL, reference REAL NOT NULL, stop REAL NOT NULL,
+            score REAL NOT NULL, relative_volume REAL NOT NULL,
+            PRIMARY KEY(closed,symbol,frame)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS mtf_alert (
+            slot INTEGER PRIMARY KEY, symbol TEXT NOT NULL, frame TEXT NOT NULL,
+            closed INTEGER NOT NULL, low REAL NOT NULL, high REAL NOT NULL,
+            tp1 REAL NOT NULL, tp2 REAL NOT NULL, expires INTEGER NOT NULL,
+            activated INTEGER, filled INTEGER, tp1_hit INTEGER NOT NULL DEFAULT 0,
+            exit_price REAL, exit_reason TEXT,
+            UNIQUE(symbol,frame,closed)
         );
     """)
     return db
@@ -109,26 +129,82 @@ def queue(db, key, body):
 
 
 def trade_r(symbol, side, entry, stop, exit_price):
-    cost = PAPER_COST_BPS / 10_000
     if coin_m_symbol(symbol):
-        return (side * (1 / entry - 1 / exit_price) - cost * (1 / entry + 1 / exit_price)) / abs(1 / entry - 1 / stop)
-    return (side * (exit_price - entry) - cost * (entry + exit_price)) / abs(entry - stop)
+        return (side * (1 / entry - 1 / exit_price) - SIDE_COST * (1 / entry + 1 / exit_price)) / abs(1 / entry - 1 / stop)
+    return (side * (exit_price - entry) - SIDE_COST * (entry + exit_price)) / abs(entry - stop)
+
+
+def acceptable_fill(symbol, side, entry, stop, tp1, tp2):
+    return (min(entry, stop, tp1, tp2) > 0 and side * (entry - stop) > 0
+            and trade_r(symbol, side, entry, stop, stop) >= -1.5
+            and trade_r(symbol, side, entry, stop, tp1) >= 0.5
+            and trade_r(symbol, side, entry, stop, tp2) >= 1.25)
+
+
+def entry_plan(symbol, side, reference, stop):
+    risk = abs(reference - stop)
+    low, high = reference - risk / 8, reference + risk / 8
+    tp1, tp2 = reference + side * risk, reference + side * 2 * risk
+    if all(acceptable_fill(symbol, side, entry, stop, tp1, tp2) for entry in (low, high)):
+        return low, high, tp1, tp2
+
+
+def select_alert(db, now):
+    slot = (now + PKT_OFFSET) // ALERT_WINDOW
+    cutoff = (now - RANK_DELAY) // MINUTE * MINUTE
+    with db:
+        db.execute("DELETE FROM mtf_candidate WHERE closed < ?", (cutoff,))
+        if db.execute("SELECT 1 FROM mtf_alert WHERE slot=?", (slot,)).fetchone():
+            return
+        candidate = db.execute("""
+            SELECT c.symbol,c.frame,c.closed,c.side,c.reference,c.stop
+            FROM mtf_candidate c WHERE c.closed=? AND NOT EXISTS (
+                SELECT 1 FROM mtf_alert a JOIN mtf_signal s USING(symbol,frame,closed)
+                WHERE a.symbol=c.symbol AND s.state IN ('pending','open')
+            ) ORDER BY c.score DESC,c.relative_volume DESC,c.symbol,c.frame LIMIT 1
+        """, (cutoff,)).fetchone()
+        if candidate is None:
+            return
+        symbol, frame, closed, side, reference, stop = candidate
+        low, high, tp1, tp2 = entry_plan(symbol, side, reference, stop)
+        expires = cutoff + ENTRY_TTL
+        db.execute("INSERT INTO mtf_signal(symbol,frame,closed,side,stop) VALUES (?,?,?,?,?)",
+                   (symbol, frame, closed, side, stop))
+        db.execute("""INSERT INTO mtf_alert(slot,symbol,frame,closed,low,high,tp1,tp2,expires)
+                      VALUES (?,?,?,?,?,?,?,?,?)""", (slot, symbol, frame, closed, low, high, tp1, tp2, expires))
+        direction = "LONG" if side > 0 else "SHORT"
+        queue(db, f"quality:{slot}",
+              f"PAPER SIGNAL | {market_label(symbol)} | {frame} | {direction}\n"
+              f"Entry zone: {low:.10g} – {high:.10g}\n"
+              f"Stop loss: {stop:.10g}\nTP1: {tp1:.10g} | TP2: {tp2:.10g}\n"
+              f"Entry valid until {pkt(expires)}. Skip if price stays outside the zone.\n"
+              "Paper only. No live order.")
 
 
 def settle(db, symbol, bar):
     active = db.execute("""
-        SELECT frame,closed,side,stop,entry,updated FROM mtf_signal
-        WHERE symbol=? AND state IN ('pending','open')
+        SELECT s.frame,s.closed,s.side,s.stop,s.entry,s.updated,
+               a.slot,a.low,a.high,a.tp1,a.tp2,a.expires,a.activated,a.filled,a.tp1_hit
+        FROM mtf_signal s LEFT JOIN mtf_alert a USING(symbol,frame,closed)
+        WHERE s.symbol=? AND s.state IN ('pending','open')
     """, (symbol,)).fetchall()
-    for frame, closed, side, stop, entry, updated in active:
+    for frame, closed, side, stop, entry, updated, slot, low, high, tp1, tp2, valid, start, filled, partial in active:
         planned = closed + MINUTE
         if bar.timestamp < planned or (updated is not None and bar.timestamp <= updated):
             continue
         source, count = FORMATS[frame]
-        expiry = planned + 4 * BASE[source] * count
         outcome, state = None, "open"
-        if ((entry is None and bar.timestamp != planned)
-                or (updated is not None and bar.timestamp != updated + MINUTE)):
+        exit_price, exit_reason = None, None
+        if slot is not None and entry is None:
+            if bar.timestamp >= valid:
+                state = "no_fill"
+            elif (start is None or bar.timestamp < start or not low <= bar.open <= high
+                  or not acceptable_fill(symbol, side, bar.open, stop, tp1, tp2)):
+                continue
+            else:
+                entry, filled = bar.open, bar.timestamp
+        elif ((entry is None and bar.timestamp != planned)
+              or (updated is not None and bar.timestamp != updated + MINUTE)):
             state = "data_gap"
         elif entry is None:
             if side * (bar.open - stop) <= 0:
@@ -137,27 +213,37 @@ def settle(db, symbol, bar):
                 entry = bar.open
 
         if state == "open":
-            target = entry + 2 * side * abs(entry - stop)
+            expiry = (filled if slot is not None else planned) + 4 * BASE[source] * count
+            target = tp2 if slot is not None else entry + 2 * side * abs(entry - stop)
             hit_stop = bar.low <= stop if side > 0 else bar.high >= stop
             hit_target = bar.high >= target if side > 0 else bar.low <= target
             if hit_stop:
-                outcome = trade_r(symbol, side, entry, stop,
-                                  min(stop, bar.open) if side > 0 else max(stop, bar.open))
-            elif hit_target:
-                outcome = trade_r(symbol, side, entry, stop, target)
-            elif bar.timestamp + MINUTE >= expiry:
-                outcome = trade_r(symbol, side, entry, stop, bar.close)
-            if outcome is not None:
+                exit_price = min(stop, bar.open) if side > 0 else max(stop, bar.open)
+                exit_reason = "stop"
+            else:
+                if slot is not None and (bar.high >= tp1 if side > 0 else bar.low <= tp1):
+                    partial = 1
+                if hit_target:
+                    exit_price, exit_reason = target, "tp2"
+                elif bar.timestamp + MINUTE >= expiry:
+                    exit_price, exit_reason = bar.close, "timeout"
+            if exit_price is not None:
+                outcome = trade_r(symbol, side, entry, stop, exit_price)
+                if partial:
+                    outcome = (outcome + trade_r(symbol, side, entry, stop, tp1)) / 2
                 state = "closed"
         db.execute("""
             UPDATE mtf_signal SET state=?, entry=?, updated=?, outcome_r=?
             WHERE symbol=? AND frame=? AND closed=?
         """, (state, entry, bar.timestamp, outcome, symbol, frame, closed))
-        if state != "open":
-            status = f"{outcome:+.2f}R after estimated costs, before funding" if outcome is not None else state
-            queue(db, f"result:{symbol}:{frame}:{closed}",
-                  f"PAPER RESULT | {market_label(symbol)} | {frame}\n"
-                  f"{pkt(bar.timestamp + MINUTE)}\n{status}")
+        if slot is not None:
+            db.execute("""UPDATE mtf_alert SET filled=?,tp1_hit=?,exit_price=?,exit_reason=?
+                          WHERE slot=?""", (filled, partial, exit_price, exit_reason, slot))
+            if state != "open":
+                print(json.dumps({"paper_signal": slot, "symbol": symbol, "frame": frame,
+                                  "state": state, "entry": entry, "stop": stop,
+                                  "tp1_hit": bool(partial), "exit": exit_price, "reason": exit_reason,
+                                  "net_r": outcome, "estimated_cost_bps_per_side": PAPER_COST_BPS}), flush=True)
 
 
 def rank_close(db, symbol, frame, end, context):
@@ -178,21 +264,13 @@ def rank_close(db, symbol, frame, end, context):
     if found is None:
         return
     candidate, _ = found
-    if (candidate.stop <= 0
-            or candidate.features[RELATIVE_VOLUME_INDEX] < AUDIT_MIN_RELATIVE_VOLUME / 2
-            or not rank_candidates([candidate])):
+    relative_volume = candidate.features[RELATIVE_VOLUME_INDEX]
+    if (candidate.rule_score < MIN_SCORE or relative_volume < AUDIT_MIN_RELATIVE_VOLUME / 2
+            or not entry_plan(symbol, candidate.side, candidate.close, candidate.stop)):
         return
-    inserted = db.execute("""
-        INSERT OR IGNORE INTO mtf_signal(symbol,frame,closed,side,stop) VALUES (?,?,?,?,?)
-    """, (symbol, frame, end, candidate.side, candidate.stop)).rowcount
-    if inserted:
-        direction = "LONG" if candidate.side > 0 else "SHORT"
-        queue(db, f"setup:{symbol}:{frame}:{end}",
-              f"PAPER SETUP | {market_label(symbol)} | {frame} | {direction}\n"
-              f"Closed: {pkt(end)}\n"
-              f"Reference: {candidate.close:g} | Stop: {candidate.stop:g}\n"
-              f"Paper entry from {pkt(end + MINUTE)} | Target: 2R from fill\n"
-              "Research signal. No live order.")
+    db.execute("""INSERT OR IGNORE INTO mtf_candidate VALUES (?,?,?,?,?,?,?,?)""",
+               (end, symbol, frame, candidate.side, candidate.close, candidate.stop,
+                candidate.rule_score, relative_volume))
 
 
 def ingest(db, item, frames, context):
@@ -315,26 +393,26 @@ async def deliver(db, path, token, pair):
             print(f"Telegram pairing pending: {error}", flush=True)
             await asyncio.sleep(30)
     print("Telegram private chat verified.", flush=True)
-    with db:
-        db.execute("INSERT OR IGNORE INTO mtf_outbox (id,body) VALUES (?,?)", (
-            READY_EVENT,
-            "Telegram private alerts connected. Qualifying crypto and gold paper setups and results will appear here.",
-        ))
-    if db.execute("SELECT sent FROM mtf_outbox WHERE id=?", (READY_EVENT,)).fetchone() == (1,):
-        print("Telegram already accepted the startup message.", flush=True)
+    print(f"Ranked paper alerts enabled: up to {DAILY_LIMIT} per Pakistan day; result messages disabled.", flush=True)
     while True:
-        queued = db.execute("SELECT id,body FROM mtf_outbox WHERE sent=0 ORDER BY rowid").fetchall()
-        for ids, message in message_batches(queued):
+        now = time.time_ns() // 1_000_000
+        select_alert(db, now)
+        slot = (now + PKT_OFFSET) // ALERT_WINDOW
+        queued = db.execute("""SELECT o.id,o.body FROM mtf_alert a JOIN mtf_outbox o
+                               ON o.id='quality:' || a.slot WHERE a.slot=? AND o.sent=0
+                               AND a.expires > ?""", (slot, now + MINUTE)).fetchone()
+        if queued:
+            key, message = queued
             try:
-                await asyncio.to_thread(telegram,token,"sendMessage",chat_id=chat_id,text=message)
+                await asyncio.to_thread(telegram, token, "sendMessage", chat_id=chat_id, text=message)
             except RuntimeError:
-                print("Telegram private delivery paused; outgoing messages remain queued.",flush=True)
-                break
-            with db:
-                db.executemany("UPDATE mtf_outbox SET sent=1 WHERE id=?",((key,) for key in ids))
-            if READY_EVENT in ids:
-                print("Telegram accepted the startup message.", flush=True)
-            await asyncio.sleep(1.1)
+                print("Telegram delivery failed; the signal can retry while valid.", flush=True)
+            else:
+                activated = (time.time_ns() // 60_000_000_000 + 1) * MINUTE
+                with db:
+                    db.execute("UPDATE mtf_outbox SET sent=1 WHERE id=?", (key,))
+                    db.execute("UPDATE mtf_alert SET activated=? WHERE slot=?", (activated, slot))
+                print(f"Telegram accepted ranked paper signal {slot}.", flush=True)
         await asyncio.sleep(3)
 
 
