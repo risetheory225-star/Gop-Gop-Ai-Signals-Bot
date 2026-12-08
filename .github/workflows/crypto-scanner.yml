@@ -1,20 +1,27 @@
 name: Crypto Scanner
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/crypto-scanner.yml]
 
 jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check Binance candles and send Telegram summary
+      - name: Read Binance Futures archive and send Telegram summary
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           PAIR_CODE: ${{ secrets.TELEGRAM_PAIR_CODE }}
         run: |
           python3 - <<'PY'
+          import csv
+          import io
           import json
           import os
-          from datetime import datetime, timezone
+          import zipfile
+          from datetime import datetime, timedelta, timezone
           from urllib.error import HTTPError, URLError
           from urllib.parse import urlencode
           from urllib.request import urlopen
@@ -35,7 +42,7 @@ jobs:
 
           def telegram(method, **fields):
               url = f"https://api.telegram.org/bot{token}/{method}"
-              result = request_json(url, "Telegram", urlencode(fields).encode())
+              result = request_json(url, f"Telegram {method}", urlencode(fields).encode())
               return result["result"]
 
           chat_id = None
@@ -48,17 +55,42 @@ jobs:
           if chat_id is None:
               raise SystemExit("Bot ki private chat mein pair code dobara bhejo.")
 
-          lines = ["TEST | Crypto Scanner | Binance Futures | 1H"]
-          for symbol in ("BTCUSDT", "ETHUSDT"):
-              params = urlencode({"symbol": symbol, "interval": "1h", "limit": 30})
-              url = f"https://fapi.binance.com/fapi/v1/klines?{params}"
-              candles = request_json(url, "Binance")
-              now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-              closed = [candle for candle in candles if candle[6] < now_ms]
-              if len(closed) < 20:
-                  raise SystemExit(f"{symbol}: 20 closed candles nahi milin.")
+          def archive_candles(symbol):
+              today = datetime.now(timezone.utc).date()
+              for offset in range(1, 5):
+                  day = (today - timedelta(days=offset)).isoformat()
+                  filename = f"{symbol}-1h-{day}"
+                  url = (
+                      "https://data.binance.vision/data/futures/um/daily/klines/"
+                      f"{symbol}/1h/{filename}.zip"
+                  )
+                  try:
+                      with urlopen(url, timeout=20) as response:
+                          data = response.read()
+                  except HTTPError as error:
+                      if error.code == 404:
+                          continue
+                      raise SystemExit(f"Binance archive {symbol}: HTTP {error.code}") from None
+                  except (URLError, TimeoutError) as error:
+                      reason = getattr(error, "reason", error)
+                      raise SystemExit(f"Binance archive {symbol}: {type(reason).__name__}") from None
+                  try:
+                      with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                          with archive.open(f"{filename}.csv") as csv_file:
+                              rows = csv.reader(io.TextIOWrapper(csv_file, encoding="utf-8-sig"))
+                              candles = [(int(row[6]), float(row[4])) for row in rows
+                                         if len(row) >= 7 and row[6].isdigit()]
+                  except (zipfile.BadZipFile, KeyError, ValueError):
+                      raise SystemExit(f"Binance archive {symbol} {day}: invalid candle file") from None
+                  if len(candles) >= 20:
+                      return sorted(candles)
+              raise SystemExit(f"{symbol}: no recent archive has 20 hourly candles")
 
-              prices = [float(candle[4]) for candle in closed[-20:]]
+          lines = ["HISTORICAL TEST | Binance Futures | 1H"]
+          for symbol in ("BTCUSDT", "ETHUSDT"):
+              candles = archive_candles(symbol)
+              latest_time, latest = candles[-1]
+              prices = [price for _, price in candles[-20:]]
               average = sum(prices) / len(prices)
               latest = prices[-1]
               if latest > average:
@@ -68,9 +100,9 @@ jobs:
               else:
                   status = "At 20-candle average"
 
-              close_time = datetime.fromtimestamp(closed[-1][6] / 1000, timezone.utc)
+              close_time = datetime.fromtimestamp(latest_time / 1000, timezone.utc)
               lines.append(f"{symbol} | Close {latest:g} | {status}")
-              lines.append(f"Candle close {close_time:%Y-%m-%d %H:%M:%S} UTC")
+              lines.append(f"Archived candle close {close_time:%Y-%m-%d %H:%M:%S} UTC")
 
           summary = "\n".join(lines)
           print(summary)
