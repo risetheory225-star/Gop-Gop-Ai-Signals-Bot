@@ -18,7 +18,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from crypto_scanner import HOLD, HOUR, Candle, Setup, contiguous, metrics, simulate, valid_symbol
 from strategy_scanner import DAILY_CAP, WARMUP, ContextBook, find_candidate, pakistan_day, rank_candidates
-from walk_forward import SWING_HOLD, SWING_LOOKBACK, swing_at
+from walk_forward import SWING_HOLD, SWING_LOOKBACK, setup_at, swing_at
 
 MARKET = "wss://fstream.binance.com/market"
 MARKS = f"{MARKET}/ws/!markPrice@arr"
@@ -116,10 +116,10 @@ async def collect(db, symbols):
         delay = min(delay * 2, 60)
 
 
-def paper_snapshot(db, symbols, closed_at, context, variant="hourly"):
+def paper_snapshot(db, symbols, closed_at, context, variant="hourly", session_day=None):
     if db.execute("SELECT 1 FROM scan_snapshot WHERE candle_end=?", (closed_at,)).fetchone():
         return None
-    day = pakistan_day(closed_at).isoformat()
+    day = (session_day or pakistan_day(closed_at)).isoformat()
     already_selected = {
         row[0] for row in db.execute("SELECT symbol FROM paper_signal WHERE day=?", (day,))
     }
@@ -148,6 +148,9 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly"):
             bars = [Candle(*row) for row in rows]
             if variant == "swing":
                 setup = swing_at(symbol, bars, len(bars) - 1, context)
+                candidate = setup[0] if setup is not None else None
+            elif variant == "intraday":
+                setup = setup_at(symbol, bars, len(bars) - 1, context)
                 candidate = setup[0] if setup is not None else None
             else:
                 candidate = find_candidate(symbol, bars, len(bars) - 1, context)
