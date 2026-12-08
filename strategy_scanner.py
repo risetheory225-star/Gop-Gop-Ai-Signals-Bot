@@ -217,6 +217,16 @@ def pakistan_day(timestamp):
     return datetime.fromtimestamp(timestamp / 1000, LOCAL_ZONE).date()
 
 
+def intraday_session_day(timestamp):
+    """Attribute noon through the following midnight close to one PKT session."""
+    local = datetime.fromtimestamp(timestamp / 1000, LOCAL_ZONE)
+    if local.hour >= 12:
+        return local.date()
+    if local.hour == 0 and local.minute == local.second == local.microsecond == 0:
+        return (local - timedelta(days=1)).date()
+    return None
+
+
 def rank_candidates(candidates, model=None):
     eligible = []
     for candidate in candidates:
