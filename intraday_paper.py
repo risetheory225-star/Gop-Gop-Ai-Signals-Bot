@@ -23,6 +23,7 @@ from walk_forward import AUDIT_MIN_RELATIVE_VOLUME, DAY, SWING_LOOKBACK
 from gold_spot import spot_status
 
 BACKFILL_SYMBOLS = 36
+GOLD_PERPETUAL = "XAUUSDT"
 CONNECTION_LEAD_SECONDS = 35
 CLOSE_GRACE_SECONDS = 75
 
@@ -81,9 +82,11 @@ def backfill_plan(db, symbols, target):
     last_completed_day = (target - HOUR) // DAY * DAY - DAY
     days = range(oldest // DAY * DAY, last_completed_day + 1, DAY)
     offset = (target // HOUR * BACKFILL_SYMBOLS) % len(symbols)
-    batch = (symbols[offset:] + symbols[:offset])[:BACKFILL_SYMBOLS]
+    rotated = symbols[offset:] + symbols[:offset]
+    batch = ([GOLD_PERPETUAL] if GOLD_PERPETUAL in symbols else [])
+    batch.extend(symbol for symbol in rotated if symbol != GOLD_PERPETUAL)
     requests = {}
-    for symbol in batch:
+    for symbol in batch[:BACKFILL_SYMBOLS]:
         periods = []
         for day in days:
             first = max(day, oldest)
@@ -134,6 +137,16 @@ async def market_universe():
 
 
 async def run(args):
+    if args.warm_gold:
+        now = int(time.time() * 1000)
+        target = (now // HOUR + 1) * HOUR
+        with closing(connect_db(args.db)) as db:
+            loaded = await backfill(db, [GOLD_PERPETUAL], target)
+            total = db.execute("SELECT COUNT(*) FROM hourly_candle WHERE symbol=?",
+                               (GOLD_PERPETUAL,)).fetchone()[0]
+        print(json.dumps({"mode": "Gold perpetual archive warm-up", "symbol": GOLD_PERPETUAL,
+                          "candles_loaded": loaded, "candles_in_state": total}))
+        return
     markets, errors = await market_universe()
     symbols = sorted({symbol for group in markets.values() for symbol in group})
     counts = {"usd_m": len(markets.get(MARKET, [])),
@@ -198,7 +211,9 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default="intraday_state/paper.sqlite")
-    parser.add_argument("--check", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--warm-gold", action="store_true")
     args = parser.parse_args()
     try:
         asyncio.run(run(args))
