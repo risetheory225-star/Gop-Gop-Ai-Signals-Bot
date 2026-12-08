@@ -7,6 +7,9 @@ on:
         description: Verify public market data without starting a paper scan
         type: boolean
         default: true
+  push:
+    branches: [main]
+    paths: [.github/workflows/intraday-paper.yml]
   schedule:
     - cron: '43 * * * *'
 
@@ -30,19 +33,34 @@ jobs:
           path: intraday_state/paper.sqlite
           key: intraday-paper-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: intraday-paper-v1-
-      - name: Install WebSocket client
+      - name: Install paper scanner dependencies
+        id: runtime
         run: |
           python3 -m venv .venv
-          .venv/bin/python -m pip install --disable-pip-version-check 'websockets==16.0'
+          .venv/bin/python -m pip install --disable-pip-version-check 'websockets==16.0' 'cryptography==50.0.0'
       - name: Capture hourly candles or verify the market connection
         env:
           CHECK_ONLY: ${{ inputs.check_only }}
+          RUN_EVENT: ${{ github.event_name }}
         run: |
           mkdir -p intraday_state
-          if [ "$CHECK_ONLY" = true ]; then
+          if [ "$CHECK_ONLY" = true ] || [ "$RUN_EVENT" = push ]; then
             .venv/bin/python intraday_paper.py --check
           else
             .venv/bin/python intraday_paper.py
+          fi
+      - name: Send paper updates to Telegram
+        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && (github.event_name == 'push' || inputs.check_only != true) }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_PAIR_CODE: ${{ secrets.TELEGRAM_PAIR_CODE }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$RUN_EVENT" = push ]; then
+            .venv/bin/python paper_telegram.py --announce
+          else
+            .venv/bin/python paper_telegram.py
           fi
       - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         if: always() && hashFiles('intraday_state/paper.sqlite') != ''
