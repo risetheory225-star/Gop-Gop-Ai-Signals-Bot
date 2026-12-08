@@ -16,35 +16,45 @@ from datetime import datetime, timezone
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from crypto_scanner import HOLD, HOUR, Candle, Setup, contiguous, metrics, simulate, valid_symbol
+from crypto_scanner import HOLD, HOUR, Candle, Setup, coin_m_symbol, contiguous, metrics, simulate, valid_symbol
 from strategy_scanner import DAILY_CAP, WARMUP, ContextBook, find_candidate, pakistan_day, rank_candidates
 from walk_forward import AUDIT_MIN_RELATIVE_VOLUME, RELATIVE_VOLUME_INDEX, SWING_HOLD, SWING_LOOKBACK, swing_at
 
 MARKET = "wss://fstream.binance.com/market"
-MARKS = f"{MARKET}/ws/!markPrice@arr"
+COIN_M_MARKET = "wss://dstream.binance.com"
 GROUP_SIZE = 80
 REPORT_DELAY_MS = 45_000
 ENTRY_DELAY_HOURS = 1
 PAPER_COST_BPS = 8.0
 
 
-async def discover_symbols():
+async def discover_symbols(market=MARKET, expected=None):
+    symbols = set()
     for attempt in range(2):
         try:
-            async with connect(MARKS, open_timeout=12, close_timeout=2) as stream:
-                event = json.loads(await asyncio.wait_for(stream.recv(), timeout=12))
+            async with connect(f"{market}/ws/!markPrice@arr", open_timeout=12, close_timeout=2) as stream:
+                for _ in range(4):
+                    try:
+                        event = json.loads(await asyncio.wait_for(stream.recv(), timeout=5))
+                    except TimeoutError:
+                        if symbols:
+                            break
+                        raise
+                    if isinstance(event, dict):
+                        event = event.get("data", [])
+                    symbols.update(row.get("s") for row in event
+                                   if row.get("e") == "markPriceUpdate")
             break
         except (OSError, TimeoutError):
             if attempt:
                 raise
             await asyncio.sleep(2)
-    if isinstance(event, dict):
-        event = event.get("data", [])
-    symbols = {
-        event_row.get("s") for event_row in event
-        if event_row.get("e") == "markPriceUpdate"
-    }
-    eligible = sorted(symbol for symbol in symbols if isinstance(symbol, str) and valid_symbol(symbol))
+    eligible = sorted(
+        symbol for symbol in symbols
+        if isinstance(symbol, str) and valid_symbol(symbol) and (
+            expected is None or coin_m_symbol(symbol) == expected
+        )
+    )
     if not eligible:
         raise ValueError("live mark-price stream returned no symbols")
     return eligible
@@ -211,7 +221,8 @@ def settle_paper(db, as_of, variant):
             continue
         if entry:
             result = simulate(bars, 0, Setup(side, stop, ()), PAPER_COST_BPS / 10_000,
-                              hold=hold, entry_delay=ENTRY_DELAY_HOURS, settle_early=True)
+                              hold=hold, entry_delay=ENTRY_DELAY_HOURS, settle_early=True,
+                              inverse=coin_m_symbol(symbol))
             if result is not None:
                 end, net = result
                 completed.append((day, symbol, "closed", entry.open, bars[end].timestamp + HOUR, net))
@@ -254,10 +265,10 @@ async def snapshots(db, symbols, context, variant):
         await asyncio.sleep(15)
 
 
-async def probe(symbols):
+async def probe(symbols, market=MARKET):
     streams = "/".join(urllib.parse.quote(f"{symbol.lower()}@kline_1h", safe="@") for symbol in symbols)
     observed = set()
-    async with connect(f"{MARKET}/stream?streams={streams}", open_timeout=10, close_timeout=2) as socket:
+    async with connect(f"{market}/stream?streams={streams}", open_timeout=10, close_timeout=2) as socket:
         async with asyncio.timeout(15):
             while len(observed) < len(symbols):
                 event = json.loads(await socket.recv()).get("data", {})
