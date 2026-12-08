@@ -106,10 +106,10 @@ def setup_at(symbol, bars, index, context):
                      0.45 + 0.20 * trend + 0.10 * feature[6], feature, ("volume_breakout",)), 1.0
 
 
-def swing_at(symbol, bars, index, context):
+def swing_at(symbol, bars, index, context, rolling=False):
     current = bars[index]
     stamp = current.timestamp + HOUR
-    if stamp % DAY:
+    if not rolling and stamp % DAY:
         return None
     history = bars[index - SWING_LOOKBACK + 1:index + 1]
     if not contiguous(history):
@@ -120,17 +120,17 @@ def swing_at(symbol, bars, index, context):
         days.append(Candle(day[0].timestamp, day[0].open, max(b.high for b in day),
                            min(b.low for b in day), day[-1].close,
                            sum(b.volume for b in day)))
-    return swing_daily(symbol, days, index, context)
+    return swing_daily(symbol, days, index, context, require_utc_close=not rolling)
 
 
-def swing_daily(symbol, days, index, context):
+def swing_daily(symbol, days, index, context, require_utc_close=True):
     if len(days) != SWING_LOOKBACK // 24 or any(
         end.timestamp - start.timestamp != DAY for start, end in zip(days, days[1:])
     ):
         return None
     current = days[-1]
     stamp = current.timestamp + DAY
-    if stamp % DAY:
+    if require_utc_close and stamp % DAY:
         return None
     atr = statistics.fmean(
         max(day.high, previous.close) - min(day.low, previous.close)
@@ -180,7 +180,10 @@ def funding_cost(bars, candidate, exit_idx, funding, entry_delay=0):
 
 
 def observations(data, rates, context, friction, stress, variant, hold, entry_delay, intraday=False):
-    setup_detector = swing_at if variant == "swing" else setup_at
+    def setup_detector(symbol, bars, index):
+        if variant == "swing":
+            return swing_at(symbol, bars, index, context, rolling=intraday)
+        return setup_at(symbol, bars, index, context)
     warmup = SWING_LOOKBACK if variant == "swing" else WARMUP
     rows = []
     for symbol, bars in data.items():
@@ -188,7 +191,7 @@ def observations(data, rates, context, friction, stress, variant, hold, entry_de
         for index in range(warmup, len(bars) - hold - entry_delay):
             if intraday and intraday_session_day(bars[index].timestamp + HOUR) is None:
                 continue
-            selected = setup_detector(symbol, bars, index, context)
+            selected = setup_detector(symbol, bars, index)
             if selected is None:
                 continue
             candidate, breakout = selected
