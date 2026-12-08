@@ -139,9 +139,9 @@ def detect_setup(bars, index):
     return Setup(side, stop, features)
 
 
-def simulate(bars, index, setup, friction):
-    future = bars[index + 1:index + HOLD + 1]
-    if len(future) < HOLD or not contiguous([bars[index], *future]):
+def simulate(bars, index, setup, friction, hold=HOLD):
+    future = bars[index + 1:index + hold + 1]
+    if len(future) < hold or not contiguous([bars[index], *future]):
         return None
     entry = future[0].open
     risk = setup.side * (entry - setup.stop)
