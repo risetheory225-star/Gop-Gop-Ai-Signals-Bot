@@ -1,0 +1,53 @@
+name: Daily Swing Paper Scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: Verify data access and warm up archive history
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths: [.github/workflows/daily-paper.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-swing-paper-state
+  cancel-in-progress: false
+
+jobs:
+  paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 42
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: paper_state/paper.sqlite
+          key: swing-paper-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: swing-paper-v1-
+      - name: Install WebSocket client
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check 'websockets==16.0'
+      - name: Check or run paper scanner
+        env:
+          RUN_EVENT: ${{ github.event_name }}
+          CHECK_ONLY: ${{ inputs.check_only }}
+        run: |
+          mkdir -p paper_state
+          if [ "$RUN_EVENT" = push ] || [ "$CHECK_ONLY" = true ]; then
+            .venv/bin/python daily_paper.py --check
+          else
+            .venv/bin/python daily_paper.py
+          fi
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        if: always() && hashFiles('paper_state/paper.sqlite') != ''
+        with:
+          path: paper_state/paper.sqlite
+          key: swing-paper-v1-${{ github.run_id }}-${{ github.run_attempt }}
