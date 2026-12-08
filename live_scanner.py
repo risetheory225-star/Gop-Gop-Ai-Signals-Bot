@@ -1,7 +1,7 @@
 """Collect live Binance USD-M candles and record paper setups in SQLite.
 
 Requires Python 3.11+ and websockets 16.0. A new database needs 73 hourly closes
-per symbol before it can rank setups.
+per symbol for hourly rankings, or 288 for the swing benchmark.
 """
 
 import argparse
@@ -18,6 +18,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from crypto_scanner import HOUR, Candle, valid_symbol
 from strategy_scanner import DAILY_CAP, WARMUP, ContextBook, find_candidate, pakistan_day, rank_candidates
+from walk_forward import SWING_LOOKBACK, swing_at
 
 MARKET = "wss://fstream.binance.com/market"
 MARKS = f"{MARKET}/ws/!markPrice@arr"
@@ -108,14 +109,15 @@ async def collect(db, symbols):
         delay = min(delay * 2, 60)
 
 
-def paper_snapshot(db, symbols, closed_at, context):
+def paper_snapshot(db, symbols, closed_at, context, variant="hourly"):
     if db.execute("SELECT 1 FROM scan_snapshot WHERE candle_end=?", (closed_at,)).fetchone():
         return None
     day = pakistan_day(closed_at).isoformat()
     already_selected = {
         row[0] for row in db.execute("SELECT symbol FROM paper_signal WHERE day=?", (day,))
     }
-    first = closed_at - (WARMUP + 1) * HOUR
+    lookback = SWING_LOOKBACK if variant == "swing" else WARMUP + 1
+    first = closed_at - lookback * HOUR
     last = closed_at - HOUR
     ready = 0
     candidates = []
@@ -125,11 +127,16 @@ def paper_snapshot(db, symbols, closed_at, context):
                WHERE symbol=? AND timestamp BETWEEN ? AND ? ORDER BY timestamp""",
             (symbol, first, last),
         ).fetchall()
-        if len(rows) != WARMUP + 1 or rows[0][0] != first or rows[-1][0] != last:
+        if len(rows) != lookback or rows[0][0] != first or rows[-1][0] != last:
             continue
         ready += 1
         if symbol not in already_selected:
-            candidate = find_candidate(symbol, [Candle(*row) for row in rows], WARMUP, context)
+            bars = [Candle(*row) for row in rows]
+            if variant == "swing":
+                setup = swing_at(symbol, bars, len(bars) - 1, context)
+                candidate = setup[0] if setup is not None else None
+            else:
+                candidate = find_candidate(symbol, bars, len(bars) - 1, context)
             if candidate is not None:
                 candidates.append(candidate)
 
@@ -147,22 +154,26 @@ def paper_snapshot(db, symbols, closed_at, context):
                        (day, signal["symbol"], closed_at, signal["side"],
                         signal["reference_close"], signal["invalidation"], signal["rules_score"],
                         json.dumps(signal["factors"])))
-        db.execute("DELETE FROM hourly_candle WHERE timestamp < ?", (closed_at - 168 * HOUR,))
+        db.execute("DELETE FROM hourly_candle WHERE timestamp < ?",
+                   (closed_at - max(168, lookback + 48) * HOUR,))
     return {
         "mode": "unvalidated paper research",
+        "variant": variant,
         "candle_close_utc": datetime.fromtimestamp(closed_at / 1000, timezone.utc).isoformat(),
         "symbols_monitored": len(symbols), "symbols_with_contiguous_history": ready,
         "paper_signals": selected,
     }
 
 
-async def snapshots(db, symbols, context):
+async def snapshots(db, symbols, context, variant):
+    period = 24 * HOUR if variant == "swing" else HOUR
     while True:
         now = int(time.time() * 1000)
-        closed_at = (now - REPORT_DELAY_MS) // HOUR * HOUR
-        result = paper_snapshot(db, symbols, closed_at, context)
-        if result is not None:
-            print(json.dumps(result, ensure_ascii=False), flush=True)
+        closed_at = (now - REPORT_DELAY_MS) // period * period
+        if now - closed_at <= 5 * 60_000:
+            result = paper_snapshot(db, symbols, closed_at, context, variant)
+            if result is not None:
+                print(json.dumps(result, ensure_ascii=False), flush=True)
         await asyncio.sleep(15)
 
 
@@ -190,7 +201,7 @@ async def run(args):
         async with asyncio.TaskGroup() as tasks:
             for group in groups:
                 tasks.create_task(collect(db, group))
-            tasks.create_task(snapshots(db, symbols, context))
+            tasks.create_task(snapshots(db, symbols, context, args.variant))
 
 
 def main():
@@ -199,9 +210,12 @@ def main():
     universe.add_argument("--symbols", nargs="+")
     universe.add_argument("--all-usdm", action="store_true")
     parser.add_argument("--probe", action="store_true")
-    parser.add_argument("--db", default="paper_scanner.sqlite")
+    parser.add_argument("--variant", choices=("hourly", "swing"), default="hourly")
+    parser.add_argument("--db", help="Use a different database for each strategy variant")
     parser.add_argument("--context")
     args = parser.parse_args()
+    if not args.db:
+        args.db = f"paper_scanner_{args.variant}.sqlite"
     if args.symbols and not all(valid_symbol(symbol) for symbol in args.symbols):
         parser.error("invalid symbol")
     try:
