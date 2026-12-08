@@ -7,8 +7,6 @@ on:
         description: Verify data access and warm up archive history
         type: boolean
         default: true
-  schedule:
-    - cron: '40 23 * * *'
 
 permissions:
   contents: read
