@@ -34,6 +34,7 @@ ENTRY_TTL = HOUR
 MAX_HOLD = 6 * HOUR
 MIN_SCORE = 0.65
 SIDE_COST = PAPER_COST_BPS / 10_000
+FIB_RETRACE = (0.50, 0.618)
 BASE = {"1m": MINUTE, "1h": HOUR, "1d": DAY}
 FORMATS = {
     "1m": ("1m", 1), "2m": ("1m", 2), "3m": ("1m", 3), "5m": ("1m", 5),
@@ -274,6 +275,36 @@ def average_range(bars):
                             for prev, bar in zip(bars, bars[1:]))
 
 
+def fib_pullback(sweeps, side):
+    extreme = (lambda bar: bar.low) if side == 1 else (lambda bar: bar.high)
+    origin_index = min(range(len(sweeps)), key=lambda i: (side * extreme(sweeps[i]), -i))
+    origin = extreme(sweeps[origin_index])
+    # The sweep bar's wick on the opposite side may precede the sweep itself.
+    # Use its confirmed close and any subsequent closed candles for the leg.
+    peaks = [sweeps[origin_index].close]
+    peaks.extend(bar.high if side == 1 else bar.low for bar in sweeps[origin_index + 1:])
+    end = max(peaks, key=lambda price: side * price)
+    move = end - origin
+    return tuple(sorted(end - ratio * move for ratio in FIB_RETRACE))
+
+
+def structural_stop(side, sweep, zone_edge, contexts, atr, intraday_range):
+    boundary = min(sweep, zone_edge) if side == 1 else max(sweep, zone_edge)
+    liquidity = [boundary]
+    for series in contexts.values():
+        adverse = [bar.low if side == 1 else bar.high for bar in series]
+        for i in range(1, len(adverse) - 1):
+            level = adverse[i]
+            if not (0 < side * (boundary - level) <= 0.65 * intraday_range):
+                continue
+            if side * level <= min(side * adverse[i - 1], side * adverse[i + 1]) and all(
+                side * price >= side * level for price in adverse[i + 1:]
+            ):
+                liquidity.append(level)
+    outer = min(liquidity, key=lambda price: side * price)
+    return outer - side * max(0.30 * atr, 0.30 * intraday_range)
+
+
 def structure_plan(symbol, bars, contexts, stats=None):
     def reject(reason):
         if stats is not None:
@@ -333,8 +364,8 @@ def structure_plan(symbol, bars, contexts, stats=None):
             blocks.append((before.low, before.high))
 
     reference = current.close
-    stop_buffer = max(0.18 * atr, 0.14 * intraday_range)
     structure = swept_low if side == 1 else swept_high
+    fib_low, fib_high = fib_pullback(sweeps, side)
     liquidity = set()
     for series in [bars, *contexts.values()]:
         for prev, bar, following in zip(series, series[1:], series[2:]):
@@ -346,18 +377,21 @@ def structure_plan(symbol, bars, contexts, stats=None):
 
     best = None
     retest_zones = 0
-    for low, high, label in [*(z + ("FVG",) for z in zones), *(z + ("OB",) for z in blocks)]:
-        if not (high < reference if side == 1 else low > reference):
+    fib_zones = 0
+    for zone_low, zone_high, label in [*(z + ("FVG",) for z in zones), *(z + ("OB",) for z in blocks)]:
+        if not (zone_high < reference if side == 1 else zone_low > reference):
             continue
-        near = high if side == 1 else low
-        mid = (low + high) / 2
-        # Use the nearer half of the zone. Far-away zones are unlikely retests.
+        near = zone_high if side == 1 else zone_low
         if not 0 < side * (reference - near) <= 0.85 * intraday_range:
             continue
         retest_zones += 1
-        low, high = sorted((near, mid))
-        boundary = min(structure, low) if side == 1 else max(structure, high)
-        stop = boundary - side * stop_buffer
+        low, high = max(zone_low, fib_low), min(zone_high, fib_high)
+        near = high if side == 1 else low
+        if high <= low or side * (reference - near) > 0.85 * intraday_range:
+            continue
+        fib_zones += 1
+        zone_edge = zone_low if side == 1 else zone_high
+        stop = structural_stop(side, structure, zone_edge, contexts, atr, intraday_range)
         has_overlap = any(a <= high and b >= low for a, b in (blocks if label == "FVG" else zones))
         tp1 = tp2 = None
         for level in levels:
@@ -380,12 +414,15 @@ def structure_plan(symbol, bars, contexts, stats=None):
                  + 0.10 * min(relative / 2, 1) + 0.08 * has_overlap
                  + 0.10 * (1 - side * (reference - near) / intraday_range)
                  + 0.12 * min(min(trade_r(symbol, side, e, stop, tp2) for e in (low, high)) / 3, 1))
-        factors = f"Liquidity sweep + {'FVG/OB overlap' if has_overlap else label} retest + trend confirmation"
+        factors = (f"Liquidity sweep + {'FVG/OB overlap' if has_overlap else label} retest "
+                   "+ Fib 50–61.8% + trend confirmation. SL beyond nearby structure.")
         plan = (side, low, high, stop, tp1, tp2, score, relative, factors)
         if best is None or score > best[6]:
             best = plan
     if best is None:
-        return reject("targets_or_costs" if retest_zones else "no_nearby_retest_zone")
+        if not retest_zones:
+            return reject("no_nearby_retest_zone")
+        return reject("targets_or_costs" if fib_zones else "no_fib_overlap")
     return best
 
 
