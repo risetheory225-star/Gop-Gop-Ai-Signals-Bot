@@ -16,14 +16,16 @@ from datetime import datetime, timezone
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from crypto_scanner import HOUR, Candle, valid_symbol
+from crypto_scanner import HOLD, HOUR, Candle, Setup, contiguous, metrics, simulate, valid_symbol
 from strategy_scanner import DAILY_CAP, WARMUP, ContextBook, find_candidate, pakistan_day, rank_candidates
-from walk_forward import SWING_LOOKBACK, swing_at
+from walk_forward import SWING_HOLD, SWING_LOOKBACK, swing_at
 
 MARKET = "wss://fstream.binance.com/market"
 MARKS = f"{MARKET}/ws/!markPrice@arr"
 GROUP_SIZE = 80
 REPORT_DELAY_MS = 45_000
+ENTRY_DELAY_HOURS = 1
+PAPER_COST_BPS = 8.0
 
 
 async def discover_symbols():
@@ -64,6 +66,11 @@ def connect_db(path):
             score REAL NOT NULL, factors TEXT NOT NULL, PRIMARY KEY (day, symbol)
         );
         CREATE TABLE IF NOT EXISTS scan_snapshot (candle_end INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS paper_outcome (
+            day TEXT NOT NULL, symbol TEXT NOT NULL, status TEXT NOT NULL,
+            entry_price REAL, outcome_at INTEGER NOT NULL, net_r REAL,
+            PRIMARY KEY (day, symbol)
+        );
     """)
     return db
 
@@ -116,6 +123,13 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly"):
     already_selected = {
         row[0] for row in db.execute("SELECT symbol FROM paper_signal WHERE day=?", (day,))
     }
+    pending = {
+        row[0] for row in db.execute("""
+            SELECT s.symbol FROM paper_signal s
+            LEFT JOIN paper_outcome o ON o.day=s.day AND o.symbol=s.symbol
+            WHERE o.day IS NULL
+        """)
+    }
     lookback = SWING_LOOKBACK if variant == "swing" else WARMUP + 1
     first = closed_at - lookback * HOUR
     last = closed_at - HOUR
@@ -130,7 +144,7 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly"):
         if len(rows) != lookback or rows[0][0] != first or rows[-1][0] != last:
             continue
         ready += 1
-        if symbol not in already_selected:
+        if symbol not in already_selected and symbol not in pending:
             bars = [Candle(*row) for row in rows]
             if variant == "swing":
                 setup = swing_at(symbol, bars, len(bars) - 1, context)
@@ -144,6 +158,9 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly"):
     selected = [
         {"symbol": candidate.symbol, "side": "LONG" if candidate.side > 0 else "SHORT",
          "reference_close": candidate.close, "invalidation": candidate.stop,
+         "paper_entry_utc": datetime.fromtimestamp(
+             (closed_at + ENTRY_DELAY_HOURS * HOUR) / 1000, timezone.utc
+         ).isoformat(),
          "rules_score": candidate.rule_score, "factors": candidate.factors}
         for candidate, _ in rank_candidates(candidates)[:remaining]
     ]
@@ -165,10 +182,67 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly"):
     }
 
 
+def settle_paper(db, as_of, variant):
+    hold = SWING_HOLD if variant == "swing" else HOLD
+    pendings = db.execute("""
+        SELECT s.day,s.symbol,s.candle_end,s.side,s.stop FROM paper_signal s
+        LEFT JOIN paper_outcome o ON o.day=s.day AND o.symbol=s.symbol
+        WHERE o.day IS NULL AND s.candle_end <= ?
+    """, (as_of - (ENTRY_DELAY_HOURS + 1) * HOUR,)).fetchall()
+    completed = []
+    for day, symbol, signal_at, direction, stop in pendings:
+        limit = signal_at + (ENTRY_DELAY_HOURS + hold) * HOUR
+        bars = [
+            Candle(*row) for row in db.execute("""
+                SELECT timestamp,open,high,low,close,volume FROM hourly_candle
+                WHERE symbol=? AND timestamp>=? AND timestamp<? ORDER BY timestamp
+            """, (symbol, signal_at - HOUR, min(limit, as_of)))
+        ]
+        entry_index = 1 + ENTRY_DELAY_HOURS
+        entry = (bars[entry_index] if len(bars) > entry_index
+                 and bars[0].timestamp == signal_at - HOUR
+                 and contiguous(bars[:entry_index + 1]) else None)
+        side = 1 if direction == "LONG" else -1
+        if entry and (entry.open <= 0 or side * (entry.open - stop) <= 0):
+            completed.append((day, symbol, "invalid_entry", entry.open, entry.timestamp + HOUR, None))
+            continue
+        if entry:
+            result = simulate(bars, 0, Setup(side, stop, ()), PAPER_COST_BPS / 10_000,
+                              hold=hold, entry_delay=ENTRY_DELAY_HOURS, settle_early=True)
+            if result is not None:
+                end, net = result
+                completed.append((day, symbol, "closed", entry.open, bars[end].timestamp + HOUR, net))
+                continue
+        if as_of >= limit + 24 * HOUR:
+            completed.append((day, symbol, "data_gap", None, as_of, None))
+    with db:
+        db.executemany("INSERT OR IGNORE INTO paper_outcome VALUES (?,?,?,?,?,?)", completed)
+    return completed
+
+
+def paper_report(db):
+    rows = db.execute("SELECT status,net_r FROM paper_outcome ORDER BY outcome_at,day,symbol").fetchall()
+    total = db.execute("SELECT COUNT(*) FROM paper_signal").fetchone()[0]
+    result = metrics([(None, net) for status, net in rows if status == "closed"])
+    result.update({
+        "scope": "paper fills",
+        "funding_included": False,
+        "estimated_cost_bps_per_side": PAPER_COST_BPS,
+        "recorded_signals": total,
+        "pending": total - len(rows),
+        "invalid_entry": sum(state == "invalid_entry" for state, _ in rows),
+        "data_gap": sum(state == "data_gap" for state, _ in rows),
+    })
+    return result
+
+
 async def snapshots(db, symbols, context, variant):
     period = 24 * HOUR if variant == "swing" else HOUR
     while True:
         now = int(time.time() * 1000)
+        as_of = (now - REPORT_DELAY_MS) // HOUR * HOUR
+        if now - as_of <= 5 * 60_000 and settle_paper(db, as_of, variant):
+            print(json.dumps(paper_report(db), ensure_ascii=False), flush=True)
         closed_at = (now - REPORT_DELAY_MS) // period * period
         if now - closed_at <= 5 * 60_000:
             result = paper_snapshot(db, symbols, closed_at, context, variant)
@@ -213,11 +287,16 @@ def main():
     parser.add_argument("--variant", choices=("hourly", "swing"), default="hourly")
     parser.add_argument("--db", help="Use a different database for each strategy variant")
     parser.add_argument("--context")
+    parser.add_argument("--report", action="store_true", help="Read the paper ledger without connecting")
     args = parser.parse_args()
     if not args.db:
         args.db = f"paper_scanner_{args.variant}.sqlite"
     if args.symbols and not all(valid_symbol(symbol) for symbol in args.symbols):
         parser.error("invalid symbol")
+    if args.report:
+        with closing(connect_db(args.db)) as db:
+            print(json.dumps(paper_report(db), indent=2))
+        return 0
     try:
         asyncio.run(run(args))
     except KeyboardInterrupt:
