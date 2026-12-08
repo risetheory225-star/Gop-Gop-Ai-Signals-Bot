@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from crypto_scanner import Candle, HOUR, HOLD, Setup, contiguous, metrics, read_candles, simulate, valid_symbol
+from crypto_scanner import (
+    Candle, HOUR, HOLD, Setup, coin_m_symbol, contiguous, metrics, read_candles, simulate, valid_symbol,
+)
 from strategy_scanner import (
     DAILY_CAP, FEATURE_NAMES, WARMUP, Candidate, ContextBook, find_candidate, intraday_session_day,
     pakistan_day,
@@ -178,7 +180,12 @@ def funding_cost(bars, candidate, exit_idx, funding, entry_delay=0):
     cost = 0.0
     for stamp, rate in funding.settlements(entry.timestamp, bars[exit_idx].timestamp):
         offset = (stamp - entry.timestamp) // HOUR
-        cost += candidate.side * rate * bars[entry_idx + offset].open / risk
+        reference_price = bars[entry_idx + offset].open
+        if coin_m_symbol(candidate.symbol):
+            inverse_risk = abs(1 / entry.open - 1 / candidate.stop)
+            cost += candidate.side * rate / (reference_price * inverse_risk)
+        else:
+            cost += candidate.side * rate * reference_price / risk
     return cost
 
 
@@ -191,6 +198,7 @@ def observations(data, rates, context, friction, stress, variant, hold, entry_de
     rows = []
     for symbol, bars in data.items():
         funding = rates.get(symbol)
+        inverse = coin_m_symbol(symbol)
         for index in range(warmup, len(bars) - hold - entry_delay):
             if intraday and intraday_session_day(bars[index].timestamp + HOUR) is None:
                 continue
@@ -206,8 +214,10 @@ def observations(data, rates, context, friction, stress, variant, hold, entry_de
                 float(rate is not None), candidate.rule_score,
             )
             setup = Setup(candidate.side, candidate.stop, candidate.features)
-            simulated = simulate(bars, index, setup, friction, hold=hold, entry_delay=entry_delay)
-            stressed = simulate(bars, index, setup, stress, hold=hold, entry_delay=entry_delay)
+            simulated = simulate(bars, index, setup, friction, hold=hold, entry_delay=entry_delay,
+                                 inverse=inverse)
+            stressed = simulate(bars, index, setup, stress, hold=hold, entry_delay=entry_delay,
+                                inverse=inverse)
             if simulated is None or stressed is None:
                 rows.append(Observation(candidate, features, None, None, None))
                 continue
