@@ -51,13 +51,20 @@ def read_candles(rows):
     return sorted(candles.values(), key=lambda candle: candle.timestamp)
 
 
+def coin_m_symbol(symbol):
+    base, separator, expiry = symbol.rpartition("_")
+    return bool(separator and base.endswith("USD")
+                and (expiry == "PERP" or (len(expiry) == 6 and expiry.isdecimal())))
+
+
 def archived_candles(symbol, periods, frequency, interval="1h"):
     result = {}
     for period in periods:
         filename = f"{symbol}-{interval}-{period}"
         symbol_path = urllib.parse.quote(symbol, safe="")
         file_path = urllib.parse.quote(filename, safe="")
-        url = f"{ARCHIVE}/{frequency}/klines/{symbol_path}/{interval}/{file_path}.zip"
+        base = ARCHIVE if not coin_m_symbol(symbol) else ARCHIVE.removesuffix("/um") + "/cm"
+        url = f"{base}/{frequency}/klines/{symbol_path}/{interval}/{file_path}.zip"
         try:
             with urllib.request.urlopen(url, timeout=20) as response:
                 data = response.read()
@@ -139,7 +146,8 @@ def detect_setup(bars, index):
     return Setup(side, stop, features)
 
 
-def simulate(bars, index, setup, friction, hold=HOLD, entry_delay=0, settle_early=False):
+def simulate(bars, index, setup, friction, hold=HOLD, entry_delay=0, settle_early=False,
+             inverse=False):
     entry_index = index + 1 + entry_delay
     future = bars[entry_index:entry_index + hold]
     if not future or (len(future) < hold and not settle_early):
@@ -166,7 +174,14 @@ def simulate(bars, index, setup, friction, hold=HOLD, entry_delay=0, settle_earl
         if len(future) < hold:
             return None
         exit_price = future[-1].close
-    net = (setup.side * (exit_price - entry) - friction * (entry + exit_price)) / risk
+    if inverse:
+        if setup.stop <= 0 or exit_price <= 0:
+            return None
+        inverse_risk = abs(1 / entry - 1 / setup.stop)
+        net = (setup.side * (1 / entry - 1 / exit_price)
+               - friction * (1 / entry + 1 / exit_price)) / inverse_risk
+    else:
+        net = (setup.side * (exit_price - entry) - friction * (entry + exit_price)) / risk
     return end, net
 
 
