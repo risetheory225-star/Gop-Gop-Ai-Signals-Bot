@@ -139,9 +139,12 @@ def detect_setup(bars, index):
     return Setup(side, stop, features)
 
 
-def simulate(bars, index, setup, friction, hold=HOLD):
-    future = bars[index + 1:index + hold + 1]
-    if len(future) < hold or not contiguous([bars[index], *future]):
+def simulate(bars, index, setup, friction, hold=HOLD, entry_delay=0, settle_early=False):
+    entry_index = index + 1 + entry_delay
+    future = bars[entry_index:entry_index + hold]
+    if not future or (len(future) < hold and not settle_early):
+        return None
+    if not contiguous(bars[index:entry_index + hold]):
         return None
     entry = future[0].open
     risk = setup.side * (entry - setup.stop)
@@ -149,7 +152,7 @@ def simulate(bars, index, setup, friction, hold=HOLD):
         return None
 
     target = entry + setup.side * 2 * risk
-    for end, candle in enumerate(future, start=index + 1):
+    for end, candle in enumerate(future, start=entry_index):
         if setup.side == 1:
             hit_stop, hit_target = candle.low <= setup.stop, candle.high >= target
             stop_exit = min(setup.stop, candle.open)
@@ -160,6 +163,8 @@ def simulate(bars, index, setup, friction, hold=HOLD):
             exit_price = stop_exit if hit_stop else target
             break
     else:
+        if len(future) < hold:
+            return None
         exit_price = future[-1].close
     net = (setup.side * (exit_price - entry) - friction * (entry + exit_price)) / risk
     return end, net
