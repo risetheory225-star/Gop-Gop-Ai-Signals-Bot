@@ -17,7 +17,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 from crypto_scanner import HOUR, Candle, coin_m_symbol
 from intraday_paper import market_universe
 from live_scanner import COIN_M_MARKET, MARKET, PAPER_COST_BPS
-from paper_telegram import market_label, message_batches, pkt, telegram
+from paper_telegram import market_label, message_batches, pkt, recipient, telegram
 from strategy_scanner import ContextBook, rank_candidates
 from walk_forward import AUDIT_MIN_RELATIVE_VOLUME, DAY, RELATIVE_VOLUME_INDEX, swing_daily
 
@@ -56,6 +56,9 @@ def open_db(path):
         CREATE INDEX IF NOT EXISTS mtf_active
             ON mtf_signal(symbol,frame) WHERE state IN ('pending','open');
         CREATE TABLE IF NOT EXISTS mtf_outbox (id TEXT PRIMARY KEY, body TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS telegram_recipient (
+            slot INTEGER PRIMARY KEY CHECK (slot=1), sealed_id BLOB NOT NULL
+        );
     """)
     return db
 
@@ -286,17 +289,37 @@ async def backfill(db, symbols, frames):
                     save_bar(db,symbol,base,bar)
 
 
-async def deliver(db, token, group):
-    chat = await asyncio.to_thread(telegram,token,"getChat",chat_id=group)
-    if chat.get("type") not in {"group","supergroup"}:
-        raise RuntimeError("Telegram destination must be an authorized group")
+def pair_from_file(path, token, pair):
+    with closing(sqlite3.connect(path)) as db:
+        chat_id = recipient(db, token, pair)
+    if telegram(token, "getChat", chat_id=chat_id).get("type") != "private":
+        raise RuntimeError("Telegram destination must be a paired private chat")
+    return chat_id
+
+
+async def deliver(db, path, token, pair):
+    while True:
+        try:
+            # SQLite's connection stays on the event loop thread. Use a separate
+            # connection for pairing so Telegram I/O cannot block the feeds.
+            chat_id = await asyncio.to_thread(pair_from_file, path, token, pair)
+            break
+        except RuntimeError as error:
+            print(f"Telegram pairing pending: {error}", flush=True)
+            await asyncio.sleep(30)
+    print("Telegram private chat verified.", flush=True)
+    with db:
+        db.execute("INSERT OR IGNORE INTO mtf_outbox (id,body) VALUES (?,?)", (
+            "private-telegram-ready-v1",
+            "Telegram private alerts connected. Qualifying crypto and gold paper setups and results will appear here.",
+        ))
     while True:
         queued = db.execute("SELECT id,body FROM mtf_outbox WHERE sent=0 ORDER BY rowid").fetchall()
         for ids, message in message_batches(queued):
             try:
-                await asyncio.to_thread(telegram,token,"sendMessage",chat_id=group,text=message)
+                await asyncio.to_thread(telegram,token,"sendMessage",chat_id=chat_id,text=message)
             except RuntimeError:
-                print("Telegram group delivery paused; outgoing messages remain queued.",flush=True)
+                print("Telegram private delivery paused; outgoing messages remain queued.",flush=True)
                 break
             with db:
                 db.executemany("UPDATE mtf_outbox SET sent=1 WHERE id=?",((key,) for key in ids))
@@ -315,9 +338,9 @@ async def run(args):
             raise RuntimeError("One or more requested verification streams were unavailable")
         return
     token = os.environ.get("TELEGRAM_BOT_TOKEN","")
-    group = os.environ.get("TELEGRAM_GROUP_CHAT_ID","")
-    if not token or not group.startswith("-") or not group[1:].isdigit():
-        raise RuntimeError("Set the Telegram bot token and authorized group chat ID on the worker")
+    pair = os.environ.get("TELEGRAM_PAIR_CODE","")
+    if not token or not (pair or os.environ.get("TELEGRAM_CHAT_ID")):
+        raise RuntimeError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_PAIR_CODE or TELEGRAM_CHAT_ID on the worker")
     with closing(open_db(args.db)) as db:
         context = ContextBook()
         while True:
@@ -333,7 +356,7 @@ async def run(args):
                                 tasks.create_task(stream_market(db,market,names[start:start+32],args.frames,context))
                         if args.rest_seed:
                             tasks.create_task(backfill(db,symbols,args.frames))
-                        tasks.create_task(deliver(db,token,group))
+                        tasks.create_task(deliver(db,args.db,token,pair))
             except TimeoutError:
                 # Refresh contract listings without discarding the state or outbox.
                 continue
