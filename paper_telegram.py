@@ -13,7 +13,7 @@ from urllib.request import urlopen
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from crypto_scanner import HOUR
+from crypto_scanner import HOUR, coin_m_symbol
 from live_scanner import ENTRY_DELAY_HOURS, connect_db
 from strategy_scanner import LOCAL_ZONE
 
@@ -26,6 +26,12 @@ Real order place nahi hoga."""
 
 def pkt(timestamp):
     return datetime.fromtimestamp(timestamp / 1000, LOCAL_ZONE).strftime("%d %b %H:%M PKT")
+
+
+def market_label(symbol):
+    if symbol == "XAUUSDT":
+        return "XAUUSDT (Gold perpetual)"
+    return f"{symbol} (COIN-M)" if coin_m_symbol(symbol) else symbol
 
 
 def telegram(token, method, **fields):
@@ -92,7 +98,7 @@ def pending_messages(db, announce):
     """):
         entry_at = at + ENTRY_DELAY_HOURS * HOUR
         yield f"setup:{day}:{symbol}", (
-            f"PAPER SETUP | {symbol} {direction}\n"
+            f"PAPER SETUP | {market_label(symbol)} {direction}\n"
             f"Setup time: {pkt(at)}\n"
             f"Simulated entry window: {pkt(entry_at)}\n"
             f"Reference close: {close:g} | Stop level: {stop:g}\n"
@@ -106,7 +112,7 @@ def pending_messages(db, announce):
             SELECT 1 FROM telegram_delivery d WHERE d.event_key='result:' || o.day || ':' || o.symbol
         ) ORDER BY o.outcome_at,o.symbol
     """):
-        heading = f"PAPER RESULT | {symbol} {direction}\n{pkt(at)}\n"
+        heading = f"PAPER RESULT | {market_label(symbol)} {direction}\n{pkt(at)}\n"
         if status == "closed" and price is not None and net is not None:
             result = "PROFIT" if net >= 0.005 else "LOSS" if net <= -0.005 else "FLAT"
             summary = (f"Simulated entry: {price:g}\nResult: {result} | {net:+.2f}R\n"
