@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from crypto_scanner import HOUR, HOLD, Setup, contiguous, metrics, read_candles, simulate, valid_symbol
+from crypto_scanner import Candle, HOUR, HOLD, Setup, contiguous, metrics, read_candles, simulate, valid_symbol
 from strategy_scanner import (
     DAILY_CAP, WARMUP, Candidate, ContextBook, find_candidate, pakistan_day,
 )
@@ -114,26 +114,41 @@ def swing_at(symbol, bars, index, context):
     history = bars[index - SWING_LOOKBACK + 1:index + 1]
     if not contiguous(history):
         return None
-    days = [history[i:i + 24] for i in range(0, SWING_LOOKBACK, 24)]
-    latest = days[-1]
+    days = []
+    for i in range(0, SWING_LOOKBACK, 24):
+        day = history[i:i + 24]
+        days.append(Candle(day[0].timestamp, day[0].open, max(b.high for b in day),
+                           min(b.low for b in day), day[-1].close,
+                           sum(b.volume for b in day)))
+    return swing_daily(symbol, days, index, context)
+
+
+def swing_daily(symbol, days, index, context):
+    if len(days) != SWING_LOOKBACK // 24 or any(
+        end.timestamp - start.timestamp != DAY for start, end in zip(days, days[1:])
+    ):
+        return None
+    current = days[-1]
+    stamp = current.timestamp + DAY
+    if stamp % DAY:
+        return None
     atr = statistics.fmean(
-        max(max(b.high for b in day), previous[-1].close)
-        - min(min(b.low for b in day), previous[-1].close)
+        max(day.high, previous.close) - min(day.low, previous.close)
         for previous, day in zip(days[:-2], days[1:-1])
     )
     if atr <= 0 or current.close <= 0:
         return None
-    fast = statistics.fmean(day[-1].close for day in days[-4:-1])
-    slow = statistics.fmean(day[-1].close for day in days[:-1])
+    fast = statistics.fmean(day.close for day in days[-4:-1])
+    slow = statistics.fmean(day.close for day in days[:-1])
     if abs(fast - slow) < 0.20 * atr:
         return None
     side = 1 if fast > slow else -1
-    prior = history[-6 * 24:-24]
+    prior = days[-6:-1]
     boundary = max(b.high for b in prior) if side == 1 else min(b.low for b in prior)
     if side * (current.close - boundary) <= 0:
         return None
-    average_volume = statistics.fmean(sum(b.volume for b in day) for day in days[:-1])
-    relative = sum(b.volume for b in latest) / average_volume if average_volume else 0
+    average_volume = statistics.fmean(day.volume for day in days[:-1])
+    relative = current.volume / average_volume if average_volume else 0
     if relative < 1:
         return None
     fundamental, positioning, risk_event = context.at(symbol, stamp)
