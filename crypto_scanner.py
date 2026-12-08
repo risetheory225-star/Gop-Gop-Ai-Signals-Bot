@@ -5,16 +5,20 @@ import csv
 import io
 import json
 import math
-import re
 import statistics
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 ARCHIVE = "https://data.binance.vision/data/futures/um"
+ARCHIVE_INDEX = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
+KLINE_PREFIX = "data/futures/um/daily/klines/"
+S3_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 HOUR = 3_600_000
 LOOKBACK = 48
 HOLD = 12
@@ -51,7 +55,9 @@ def archived_candles(symbol, periods, frequency):
     result = {}
     for period in periods:
         filename = f"{symbol}-1h-{period}"
-        url = f"{ARCHIVE}/{frequency}/klines/{symbol}/1h/{filename}.zip"
+        symbol_path = urllib.parse.quote(symbol, safe="")
+        file_path = urllib.parse.quote(filename, safe="")
+        url = f"{ARCHIVE}/{frequency}/klines/{symbol_path}/1h/{file_path}.zip"
         try:
             with urllib.request.urlopen(url, timeout=20) as response:
                 data = response.read()
@@ -64,6 +70,34 @@ def archived_candles(symbol, periods, frequency):
             if error.code != 404:
                 raise ValueError(f"{symbol} archive HTTP {error.code}") from None
     return sorted(result.values(), key=lambda candle: candle.timestamp)
+
+
+def archive_symbols():
+    symbols = set()
+    params = {"list-type": "2", "prefix": KLINE_PREFIX, "delimiter": "/"}
+    tokens = set()
+    while True:
+        url = f"{ARCHIVE_INDEX}?{urllib.parse.urlencode(params)}"
+        with urllib.request.urlopen(url, timeout=20) as response:
+            page = ET.parse(response).getroot()
+        for prefix in page.findall("s3:CommonPrefixes/s3:Prefix", S3_NS):
+            symbol = (prefix.text or "").removeprefix(KLINE_PREFIX).removesuffix("/")
+            if valid_symbol(symbol):
+                symbols.add(symbol)
+        if page.findtext("s3:IsTruncated", default="false", namespaces=S3_NS) != "true":
+            break
+        token = page.findtext("s3:NextContinuationToken", namespaces=S3_NS)
+        if not token or token in tokens:
+            raise ValueError("Binance archive index returned incomplete pagination")
+        tokens.add(token)
+        params["continuation-token"] = token
+    if not symbols:
+        raise ValueError("Binance archive index returned no futures symbols")
+    return sorted(symbols)
+
+
+def valid_symbol(symbol):
+    return 2 <= len(symbol) <= 32 and all(char.isalnum() or char == "_" for char in symbol)
 
 
 def contiguous(bars):
@@ -208,56 +242,87 @@ def monthly_periods(today, count):
         yield month.strftime("%Y-%m")
 
 
+def symbol_report(symbol, args, today):
+    if args.csv:
+        with open(args.csv, encoding="utf-8-sig", newline="") as file:
+            bars = read_candles(csv.reader(file))
+    elif args.mode == "backtest":
+        bars = archived_candles(symbol, monthly_periods(today, args.months), "monthly")
+    else:
+        days = ((today - timedelta(days=lag)).isoformat() for lag in range(1, 7))
+        bars = archived_candles(symbol, days, "daily")
+
+    if args.mode == "backtest":
+        return backtest(bars, args.cost_bps / 10_000)
+    if len(bars) <= LOOKBACK or not contiguous(bars[-(LOOKBACK + 1):]):
+        raise ValueError("recent archive needs 49 consecutive hourly candles")
+    setup = detect_setup(bars, len(bars) - 1)
+    candle = bars[-1]
+    return {
+        "data": "historical",
+        "candle_open_utc": datetime.fromtimestamp(
+            candle.timestamp / 1000, timezone.utc
+        ).isoformat(),
+        "close": candle.close,
+        "setup": "NO SETUP" if setup is None else ("LONG" if setup.side == 1 else "SHORT"),
+        "rule": "trend-aligned liquidity sweep",
+        "invalidation": None if setup is None else setup.stop,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["scan", "backtest"])
-    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT"])
+    parser.add_argument("mode", choices=["scan", "backtest", "catalog"])
+    universe = parser.add_mutually_exclusive_group()
+    universe.add_argument("--symbols", nargs="+", help="Defaults to BTCUSDT and ETHUSDT")
+    universe.add_argument("--archive-universe", action="store_true",
+                          help="Discover and scan symbols in the historical USD-M archive")
+    parser.add_argument("--limit", type=int, help="Use only the first N discovered symbols")
     parser.add_argument("--months", type=int, default=6)
     parser.add_argument("--cost-bps", type=float, default=8.0, help="Assumed cost per side")
     parser.add_argument("--csv", help="Optional local single-symbol OHLCV CSV with UTC epoch milliseconds")
     args = parser.parse_args()
     if not 1 <= args.months <= 24 or not math.isfinite(args.cost_bps) or args.cost_bps < 0:
         parser.error("use 1–24 months and a finite nonnegative cost")
-    if args.csv and len(args.symbols) != 1:
+    if args.archive_universe and (args.mode != "scan" or args.csv):
+        parser.error("--archive-universe is available only for archive scans")
+    if args.limit is not None and (args.limit < 1 or not args.archive_universe):
+        parser.error("--limit requires --archive-universe and a positive number")
+    if args.mode == "catalog" and (args.csv or args.symbols):
+        parser.error("catalog automatically lists symbols from the archive")
+    symbols = list(dict.fromkeys(args.symbols or ["BTCUSDT", "ETHUSDT"]))
+    if args.csv and len(symbols) != 1:
         parser.error("--csv requires exactly one symbol")
-    if not all(re.fullmatch("[A-Z0-9_]{2,24}", symbol) for symbol in args.symbols):
-        parser.error("symbols must use uppercase letters, digits, or underscores")
-    today = datetime.now(timezone.utc).date()
-    reports = {}
-    failures = 0
-    for symbol in dict.fromkeys(args.symbols):
+    if not all(valid_symbol(symbol) for symbol in symbols):
+        parser.error("symbols must be 2–32 letters, digits, or underscores")
+    if args.mode == "catalog" or args.archive_universe:
         try:
-            if args.csv:
-                with open(args.csv, encoding="utf-8-sig", newline="") as file:
-                    bars = read_candles(csv.reader(file))
-            elif args.mode == "backtest":
-                bars = archived_candles(symbol, monthly_periods(today, args.months), "monthly")
-            else:
-                days = ((today - timedelta(days=lag)).isoformat() for lag in range(1, 7))
-                bars = archived_candles(symbol, days, "daily")
+            symbols = archive_symbols()
+        except (OSError, ValueError, ET.ParseError) as error:
+            parser.exit(1, f"Binance archive index: {error}\n")
+        if args.mode == "catalog":
+            print(json.dumps({"data": "historical", "count": len(symbols), "symbols": symbols},
+                             indent=2, ensure_ascii=False))
+            return 0
+        symbols = symbols[:args.limit]
 
-            if args.mode == "backtest":
-                reports[symbol] = backtest(bars, args.cost_bps / 10_000)
-            else:
-                if len(bars) <= LOOKBACK:
-                    raise ValueError("archive needs at least 49 hourly candles")
-                setup = detect_setup(bars, len(bars) - 1)
-                candle = bars[-1]
-                reports[symbol] = {
-                    "data": "historical",
-                    "candle_open_utc": datetime.fromtimestamp(
-                        candle.timestamp / 1000, timezone.utc
-                    ).isoformat(),
-                    "close": candle.close,
-                    "setup": "NO SETUP" if setup is None else ("LONG" if setup.side == 1 else "SHORT"),
-                    "rule": "trend-aligned liquidity sweep",
-                    "invalidation": None if setup is None else setup.stop,
-                }
+    today = datetime.now(timezone.utc).date()
+
+    def checked_report(symbol):
+        try:
+            return symbol_report(symbol, args, today)
         except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
-            failures += 1
-            reports[symbol] = {"error": str(error)}
-    print(json.dumps(reports, indent=2))
-    return int(failures > 0)
+            return {"error": str(error)}
+
+    with ThreadPoolExecutor(max_workers=min(6, len(symbols))) as workers:
+        reports = dict(zip(symbols, workers.map(checked_report, symbols)))
+    if args.archive_universe:
+        successful = sum("error" not in report for report in reports.values())
+        print(json.dumps({"requested": len(symbols), "scanned": successful, "symbols": reports},
+                         indent=2, ensure_ascii=False))
+        return int(successful == 0)
+    print(json.dumps(reports, indent=2, ensure_ascii=False))
+    return int(any("error" in report for report in reports.values()))
 
 
 if __name__ == "__main__":
