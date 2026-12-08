@@ -1,0 +1,48 @@
+name: Strategy Research
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/strategy-research.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  historical:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate Python and rank archived BTC and ETH
+        run: |
+          python3 -m py_compile crypto_scanner.py strategy_scanner.py
+          python3 strategy_scanner.py rank
+  live-feed-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check official Binance Futures candle stream
+        shell: bash
+        run: |
+          probe_dir="$(mktemp -d)"
+          trap 'rm -rf "$probe_dir"' EXIT
+          if ! curl --silent --show-error --http1.1 --max-time 12 \
+            --dump-header "$probe_dir/headers" --output "$probe_dir/body" \
+            -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+            -H 'Sec-WebSocket-Version: 13' \
+            -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+            'https://fstream.binance.com/market/ws/btcusdt@kline_1m'; then
+            printf '%s\n' 'The probe window ended or the connection closed.'
+          fi
+          awk '/^HTTP\// { print }' "$probe_dir/headers"
+          if grep -Eq '^HTTP/[0-9.]+ 101' "$probe_dir/headers" &&
+             grep -aEq '"e"[[:space:]]*:[[:space:]]*"kline"' "$probe_dir/body"; then
+            printf '%s\n' 'Verified a live Binance Futures candle event.'
+          else
+            printf '%s\n' 'Live candle feed was not verified on this runner.'
+            exit 1
+          fi
