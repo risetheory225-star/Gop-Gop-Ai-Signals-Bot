@@ -38,6 +38,7 @@ jobs:
       - name: Capture hourly candles or verify the market connection
         env:
           CHECK_ONLY: ${{ inputs.check_only }}
+          XAUUSD_DATA_API_KEY: ${{ secrets.XAUUSD_DATA_API_KEY }}
         run: |
           mkdir -p intraday_state
           if [ "$CHECK_ONLY" = true ]; then
