@@ -18,7 +18,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from crypto_scanner import HOLD, HOUR, Candle, Setup, contiguous, metrics, simulate, valid_symbol
 from strategy_scanner import DAILY_CAP, WARMUP, ContextBook, find_candidate, pakistan_day, rank_candidates
-from walk_forward import SWING_HOLD, SWING_LOOKBACK, swing_at
+from walk_forward import AUDIT_MIN_RELATIVE_VOLUME, RELATIVE_VOLUME_INDEX, SWING_HOLD, SWING_LOOKBACK, swing_at
 
 MARKET = "wss://fstream.binance.com/market"
 MARKS = f"{MARKET}/ws/!markPrice@arr"
@@ -151,6 +151,9 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly", session_da
                 candidate = setup[0] if setup is not None else None
             else:
                 candidate = find_candidate(symbol, bars, len(bars) - 1, context)
+            if (variant == "rolling_swing" and candidate is not None
+                    and candidate.features[RELATIVE_VOLUME_INDEX] < AUDIT_MIN_RELATIVE_VOLUME / 2):
+                continue
             if candidate is not None:
                 candidates.append(candidate)
 
