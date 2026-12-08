@@ -235,17 +235,33 @@ def settle_paper(db, as_of, variant):
 
 
 def paper_report(db):
-    rows = db.execute("SELECT status,net_r FROM paper_outcome ORDER BY outcome_at,day,symbol").fetchall()
-    total = db.execute("SELECT COUNT(*) FROM paper_signal").fetchone()[0]
-    result = metrics([(None, net) for status, net in rows if status == "closed"])
+    rows = db.execute("""
+        SELECT s.symbol,o.status,o.net_r FROM paper_signal s
+        LEFT JOIN paper_outcome o ON o.day=s.day AND o.symbol=s.symbol
+        ORDER BY o.outcome_at,s.day,s.symbol
+    """).fetchall()
+
+    def summarize(records):
+        result = metrics([(None, net) for _, status, net in records if status == "closed"])
+        result.update({
+            "recorded_signals": len(records),
+            "pending": sum(status is None for _, status, _ in records),
+            "invalid_entry": sum(status == "invalid_entry" for _, status, _ in records),
+            "data_gap": sum(status == "data_gap" for _, status, _ in records),
+        })
+        return result
+
+    market_rows = {"usd_m_crypto": [], "coin_m": [], "gold_perpetual": []}
+    for row in rows:
+        symbol = row[0]
+        group = "gold_perpetual" if symbol == "XAUUSDT" else ("coin_m" if coin_m_symbol(symbol) else "usd_m_crypto")
+        market_rows[group].append(row)
+    result = summarize(rows)
     result.update({
         "scope": "paper fills",
         "funding_included": False,
         "estimated_cost_bps_per_side": PAPER_COST_BPS,
-        "recorded_signals": total,
-        "pending": total - len(rows),
-        "invalid_entry": sum(state == "invalid_entry" for state, _ in rows),
-        "data_gap": sum(state == "data_gap" for state, _ in rows),
+        "markets": {market: summarize(records) for market, records in market_rows.items()},
     })
     return result
 
