@@ -34,6 +34,8 @@ FORMATS = {
 }
 LOOKBACK = 12
 SEED_LIMIT = {"1m": 390, "1h": 90, "1d": 98}
+VERIFY_SYMBOLS = {"BTCUSDT", "BTCUSD_PERP", "XAUUSDT"}
+READY_EVENT = "private-telegram-ready-v1"
 
 
 def open_db(path):
@@ -239,6 +241,7 @@ async def stream_market(db, market, symbols, frames, context):
     # Minute bars are also needed to model entry and exit timing.
     bases = sorted({"1m", *(FORMATS[frame][0] for frame in frames)})
     stream = subscriptions(symbols, bases)
+    unverified = VERIFY_SYMBOLS.intersection(symbols)
     delay = 2
     while True:
         try:
@@ -248,6 +251,10 @@ async def stream_market(db, market, symbols, frames, context):
                     item = parse_event(message)
                     if item:
                         ingest(db, item, frames, context)
+                        symbol, base, bar = item
+                        if base == "1m" and symbol in unverified:
+                            unverified.remove(symbol)
+                            print(f"Live 1m candle received for {symbol} ({pkt(bar.timestamp + MINUTE)}).", flush=True)
         except InvalidStatus as error:
             code = error.response.status_code
             if code in {401,403,451}:
@@ -310,9 +317,11 @@ async def deliver(db, path, token, pair):
     print("Telegram private chat verified.", flush=True)
     with db:
         db.execute("INSERT OR IGNORE INTO mtf_outbox (id,body) VALUES (?,?)", (
-            "private-telegram-ready-v1",
+            READY_EVENT,
             "Telegram private alerts connected. Qualifying crypto and gold paper setups and results will appear here.",
         ))
+    if db.execute("SELECT sent FROM mtf_outbox WHERE id=?", (READY_EVENT,)).fetchone() == (1,):
+        print("Telegram already accepted the startup message.", flush=True)
     while True:
         queued = db.execute("SELECT id,body FROM mtf_outbox WHERE sent=0 ORDER BY rowid").fetchall()
         for ids, message in message_batches(queued):
@@ -323,6 +332,8 @@ async def deliver(db, path, token, pair):
                 break
             with db:
                 db.executemany("UPDATE mtf_outbox SET sent=1 WHERE id=?",((key,) for key in ids))
+            if READY_EVENT in ids:
+                print("Telegram accepted the startup message.", flush=True)
             await asyncio.sleep(1.1)
         await asyncio.sleep(3)
 
