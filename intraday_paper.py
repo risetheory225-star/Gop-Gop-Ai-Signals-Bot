@@ -18,7 +18,7 @@ from live_scanner import (
     parse_closed, probe, settle_paper,
 )
 from strategy_scanner import ContextBook, intraday_session_day
-from walk_forward import DAY, SWING_LOOKBACK
+from walk_forward import AUDIT_MIN_RELATIVE_VOLUME, DAY, SWING_LOOKBACK
 
 BACKFILL_SYMBOLS = 36
 CONNECTION_LEAD_SECONDS = 35
@@ -135,6 +135,7 @@ async def run(args):
         report = {
             "mode": "forward paper only",
             "strategy": "rolling_swing",
+            "minimum_relative_volume": AUDIT_MIN_RELATIVE_VOLUME,
             "candle_close_utc": iso(target),
             "market_symbols": len(symbols),
             "closed_candles_received": len(live_rows),
