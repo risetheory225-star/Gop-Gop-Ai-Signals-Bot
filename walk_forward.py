@@ -263,28 +263,33 @@ def ridge(training, penalty=0.06):
     return [row[-1] for row in matrix]
 
 
-def replay(rows, estimate, cutoff, session_key=pakistan_day):
+def replay(rows, estimate, cutoff, session_key=pakistan_day, daily_cap=DAILY_CAP):
     by_time = defaultdict(list)
     for row in rows:
         predicted = estimate(row)
         if predicted >= cutoff:
             by_time[row.candidate.at].append((predicted, row))
-    daily = defaultdict(set)
+    daily = defaultdict(int)
+    selected = defaultdict(set)
     active = {}
     fills = []
     for time, ranked in sorted(by_time.items()):
-        day = daily[session_key(time)]
+        day = session_key(time)
+        same_close = set()
         for _, row in sorted(ranked, key=lambda item: (-item[0], item[1].candidate.symbol)):
             symbol = row.candidate.symbol
-            if len(day) >= DAILY_CAP:
+            if daily_cap is not None and daily[day] >= daily_cap:
                 break
-            if symbol in day or time < active.get(symbol, 0):
+            if (symbol in same_close or time < active.get(symbol, 0)
+                    or (daily_cap is not None and symbol in selected[day])):
                 continue
-            day.add(symbol)
+            same_close.add(symbol)
+            selected[day].add(symbol)
+            daily[day] += 1
             if row.exit_at is not None:
                 active[symbol] = row.exit_at
                 fills.append(row)
-    return fills, [len(day) for day in daily.values()]
+    return fills, list(daily.values())
 
 
 def report(fills, daily, stress=False):
@@ -297,10 +302,10 @@ def report(fills, daily, stress=False):
     return outcome
 
 
-def select_threshold(validation, estimate, session_key=pakistan_day):
+def select_threshold(validation, estimate, session_key=pakistan_day, daily_cap=DAILY_CAP):
     choices = []
     for cutoff in THRESHOLDS:
-        fills, _ = replay(validation, estimate, cutoff, session_key)
+        fills, _ = replay(validation, estimate, cutoff, session_key, daily_cap)
         normal = sum(row.net for row in fills)
         stress = sum(row.stress_net for row in fills)
         if len(fills) >= MIN_CALIBRATION_TRADES and normal > 0 and stress > 0:
@@ -309,7 +314,7 @@ def select_threshold(validation, estimate, session_key=pakistan_day):
 
 
 def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, intraday=False,
-             volume_check=False):
+             volume_check=False, daily_cap=DAILY_CAP):
     hold = SWING_HOLD if variant == "swing" else HOLD
     buffer = (hold + entry_delay) * HOUR
     rows = observations(data, rates, context, friction, stress, variant, hold, entry_delay, intraday)
@@ -338,12 +343,12 @@ def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, int
             def estimate(row):
                 return dot(weights, (1.0, *row.features))
 
-            cutoff = select_threshold(validation, estimate, session_key)
+            cutoff = select_threshold(validation, estimate, session_key, daily_cap)
             if cutoff is not None:
-                fold_ai_fills, fold_ai_days = replay(evaluation, estimate, cutoff, session_key)
+                fold_ai_fills, fold_ai_days = replay(evaluation, estimate, cutoff, session_key, daily_cap)
                 model_fills.extend(fold_ai_fills)
                 model_daily.extend(fold_ai_days)
-        fills, daily = replay(evaluation, lambda row: row.candidate.rule_score, 0.60, session_key)
+        fills, daily = replay(evaluation, lambda row: row.candidate.rule_score, 0.60, session_key, daily_cap)
         baseline_fills.extend(fills)
         baseline_daily.extend(daily)
         fold = {
@@ -359,7 +364,7 @@ def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, int
                 if row.candidate.features[RELATIVE_VOLUME_INDEX] >= AUDIT_MIN_RELATIVE_VOLUME / 2
             ]
             selected, volume_days = replay(stronger_volume, lambda row: row.candidate.rule_score,
-                                           0.60, session_key)
+                                           0.60, session_key, daily_cap)
             volume_fills.extend(selected)
             volume_daily.extend(volume_days)
             fold["stronger_volume_outcome"] = report(selected, volume_days)
@@ -378,6 +383,7 @@ def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, int
         "cost_bps_per_side": round(friction * 10_000, 3),
         "stress_cost_bps_per_side": round(stress * 10_000, 3),
         "daily_zone": "Asia/Karachi",
+        "daily_cap": daily_cap,
         "intraday_noon_to_midnight": intraday,
         "folds": folds,
         "rules": report(baseline_fills, baseline_daily),
@@ -412,6 +418,8 @@ def main():
     parser.add_argument("--intraday", action="store_true", help="Use noon through midnight PKT close times")
     parser.add_argument("--volume-check", action="store_true",
                         help="Compare a preset 1.4x-volume filter on the same held-out windows")
+    parser.add_argument("--uncapped", action="store_true",
+                        help="Test all qualifying setups with one open position per symbol")
     args = parser.parse_args()
     if not all(valid_symbol(symbol) for symbol in args.symbols):
         parser.error("invalid symbol")
@@ -441,7 +449,7 @@ def main():
         result = evaluate(data, rates, ContextBook(args.context),
                           args.cost_bps / 10_000, args.stress_bps / 10_000,
                           args.variant, args.entry_delay_hours, args.intraday,
-                          args.volume_check)
+                          args.volume_check, None if args.uncapped else DAILY_CAP)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"Backtest: {error}\n")
     print(json.dumps(result, indent=2))

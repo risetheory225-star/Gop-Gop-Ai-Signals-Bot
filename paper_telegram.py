@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import time
 from contextlib import closing
 from datetime import datetime
 from urllib.error import HTTPError, URLError
@@ -17,9 +18,10 @@ from crypto_scanner import HOUR, coin_m_symbol
 from live_scanner import ENTRY_DELAY_HOURS, connect_db
 from strategy_scanner import LOCAL_ZONE
 
-ANNOUNCEMENT = """PAPER ALERTS ON
+ANNOUNCEMENT = """PAPER ALERTS UPDATE
 Pakistan time: 12 PM se 12 AM tak.
-Sirf qualified setups, session mein maximum 3.
+Gold aur crypto ke sab qualified Long/Short setups aayenge.
+Daily alert limit hata di gayi hai.
 Paper trade close hone par simulated profit ya loss ka update aayega.
 Real order place nahi hoga."""
 
@@ -88,16 +90,16 @@ def recipient(db, token, pair):
 
 def pending_messages(db, announce):
     if announce:
-        yield "paper-alerts-on-v1", ANNOUNCEMENT
+        yield "paper-alerts-uncapped-v2", ANNOUNCEMENT
 
-    for day, symbol, at, direction, close, stop in db.execute("""
-        SELECT day,symbol,candle_end,side,close,stop FROM paper_signal s
+    for symbol, at, direction, close, stop in db.execute("""
+        SELECT symbol,candle_end,side,close,stop FROM paper_signal s
         WHERE NOT EXISTS (
-            SELECT 1 FROM telegram_delivery d WHERE d.event_key='setup:' || s.day || ':' || s.symbol
+            SELECT 1 FROM telegram_delivery d WHERE d.event_key='setup:' || s.symbol || ':' || s.candle_end
         ) ORDER BY candle_end,symbol
     """):
         entry_at = at + ENTRY_DELAY_HOURS * HOUR
-        yield f"setup:{day}:{symbol}", (
+        yield f"setup:{symbol}:{at}", (
             f"PAPER SETUP | {market_label(symbol)} {direction}\n"
             f"Setup time: {pkt(at)}\n"
             f"Simulated entry window: {pkt(entry_at)}\n"
@@ -105,11 +107,11 @@ def pending_messages(db, announce):
             "Practice only. No real order."
         )
 
-    for day, symbol, direction, status, price, at, net in db.execute("""
-        SELECT o.day,o.symbol,s.side,o.status,o.entry_price,o.outcome_at,o.net_r
-        FROM paper_outcome o JOIN paper_signal s ON s.day=o.day AND s.symbol=o.symbol
+    for signal_at, symbol, direction, status, price, at, net in db.execute("""
+        SELECT o.signal_at,o.symbol,s.side,o.status,o.entry_price,o.outcome_at,o.net_r
+        FROM paper_outcome o JOIN paper_signal s ON s.candle_end=o.signal_at AND s.symbol=o.symbol
         WHERE NOT EXISTS (
-            SELECT 1 FROM telegram_delivery d WHERE d.event_key='result:' || o.day || ':' || o.symbol
+            SELECT 1 FROM telegram_delivery d WHERE d.event_key='result:' || o.symbol || ':' || o.signal_at
         ) ORDER BY o.outcome_at,o.symbol
     """):
         heading = f"PAPER RESULT | {market_label(symbol)} {direction}\n{pkt(at)}\n"
@@ -121,7 +123,21 @@ def pending_messages(db, announce):
             summary = "No paper fill. The entry was already past the stop level."
         else:
             summary = "Outcome unavailable. Required candles did not arrive."
-        yield f"result:{day}:{symbol}", heading + summary
+        yield f"result:{symbol}:{signal_at}", heading + summary
+
+
+def message_batches(events):
+    keys, texts, size = [], [], 0
+    for key, text in events:
+        units = len(text.encode("utf-16-le")) // 2
+        if keys and size + 2 + units > 3500:
+            yield keys, "\n\n".join(texts)
+            keys, texts, size = [], [], 0
+        size += units + (2 if texts else 0)
+        keys.append(key)
+        texts.append(text)
+    if keys:
+        yield keys, "\n\n".join(texts)
 
 
 def notify(db, token, pair, announce=False):
@@ -140,10 +156,12 @@ def notify(db, token, pair, announce=False):
     if not events:
         return 0
     chat_id = recipient(db, token, pair)
-    for key, message in events:
+    for index, (keys, message) in enumerate(message_batches(events)):
+        if index:
+            time.sleep(1.1)
         telegram(token, "sendMessage", chat_id=chat_id, text=message)
         with db:
-            db.execute("INSERT INTO telegram_delivery(event_key) VALUES (?)", (key,))
+            db.executemany("INSERT INTO telegram_delivery(event_key) VALUES (?)", ((key,) for key in keys))
     return len(events)
 
 
@@ -161,7 +179,7 @@ def main():
             count = notify(db, token, pair, announce=args.announce)
     except RuntimeError as error:
         parser.exit(1, f"{error}\n")
-    print(json.dumps({"paper_telegram_messages_sent": count}))
+    print(json.dumps({"paper_telegram_events_sent": count}))
 
 
 if __name__ == "__main__":

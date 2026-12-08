@@ -73,16 +73,70 @@ def connect_db(path):
         CREATE TABLE IF NOT EXISTS paper_signal (
             day TEXT NOT NULL, symbol TEXT NOT NULL, candle_end INTEGER NOT NULL,
             side TEXT NOT NULL, close REAL NOT NULL, stop REAL NOT NULL,
-            score REAL NOT NULL, factors TEXT NOT NULL, PRIMARY KEY (day, symbol)
+            score REAL NOT NULL, factors TEXT NOT NULL, PRIMARY KEY (symbol, candle_end)
         );
         CREATE TABLE IF NOT EXISTS scan_snapshot (candle_end INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS paper_outcome (
-            day TEXT NOT NULL, symbol TEXT NOT NULL, status TEXT NOT NULL,
+            day TEXT NOT NULL, symbol TEXT NOT NULL, signal_at INTEGER NOT NULL, status TEXT NOT NULL,
             entry_price REAL, outcome_at INTEGER NOT NULL, net_r REAL,
-            PRIMARY KEY (day, symbol)
+            PRIMARY KEY (symbol, signal_at)
         );
     """)
+    if "signal_at" not in {row[1] for row in db.execute("PRAGMA table_info(paper_outcome)")}:
+        migrate_signal_keys(db)
     return db
+
+
+def migrate_signal_keys(db):
+    """Keep existing fills and sent-message receipts when removing the daily cap."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("""
+            SELECT 1 FROM paper_outcome o LEFT JOIN paper_signal s
+            ON s.day=o.day AND s.symbol=o.symbol WHERE s.symbol IS NULL LIMIT 1
+        """).fetchone():
+            raise RuntimeError("Paper result has no matching setup in the old ledger")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS telegram_delivery (
+                event_key TEXT PRIMARY KEY,
+                delivered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        for category in ("setup", "result"):
+            db.execute("""
+                INSERT OR IGNORE INTO telegram_delivery(event_key, delivered_at)
+                SELECT ? || ':' || s.symbol || ':' || s.candle_end, d.delivered_at
+                FROM paper_signal s JOIN telegram_delivery d
+                ON d.event_key=? || ':' || s.day || ':' || s.symbol
+            """, (category, category))
+        db.execute("ALTER TABLE paper_signal RENAME TO paper_signal_v1")
+        db.execute("ALTER TABLE paper_outcome RENAME TO paper_outcome_v1")
+        db.execute("""
+            CREATE TABLE paper_signal (
+                day TEXT NOT NULL, symbol TEXT NOT NULL, candle_end INTEGER NOT NULL,
+                side TEXT NOT NULL, close REAL NOT NULL, stop REAL NOT NULL,
+                score REAL NOT NULL, factors TEXT NOT NULL, PRIMARY KEY (symbol, candle_end)
+            )
+        """)
+        db.execute("""
+            CREATE TABLE paper_outcome (
+                day TEXT NOT NULL, symbol TEXT NOT NULL, signal_at INTEGER NOT NULL, status TEXT NOT NULL,
+                entry_price REAL, outcome_at INTEGER NOT NULL, net_r REAL,
+                PRIMARY KEY (symbol, signal_at)
+            )
+        """)
+        db.execute("INSERT INTO paper_signal SELECT * FROM paper_signal_v1")
+        db.execute("""
+            INSERT INTO paper_outcome
+            SELECT o.day,o.symbol,s.candle_end,o.status,o.entry_price,o.outcome_at,o.net_r
+            FROM paper_outcome_v1 o JOIN paper_signal_v1 s ON s.day=o.day AND s.symbol=o.symbol
+        """)
+        db.execute("DROP TABLE paper_outcome_v1")
+        db.execute("DROP TABLE paper_signal_v1")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def parse_closed(message):
@@ -130,14 +184,15 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly", session_da
     if db.execute("SELECT 1 FROM scan_snapshot WHERE candle_end=?", (closed_at,)).fetchone():
         return None
     day = (session_day or pakistan_day(closed_at)).isoformat()
-    already_selected = {
+    uncapped = variant == "rolling_swing"
+    already_selected = set() if uncapped else {
         row[0] for row in db.execute("SELECT symbol FROM paper_signal WHERE day=?", (day,))
     }
     pending = {
         row[0] for row in db.execute("""
             SELECT s.symbol FROM paper_signal s
-            LEFT JOIN paper_outcome o ON o.day=s.day AND o.symbol=s.symbol
-            WHERE o.day IS NULL
+            LEFT JOIN paper_outcome o ON o.signal_at=s.candle_end AND o.symbol=s.symbol
+            WHERE o.signal_at IS NULL
         """)
     }
     lookback = SWING_LOOKBACK if variant in {"swing", "rolling_swing"} else WARMUP + 1
@@ -167,7 +222,7 @@ def paper_snapshot(db, symbols, closed_at, context, variant="hourly", session_da
             if candidate is not None:
                 candidates.append(candidate)
 
-    remaining = max(0, DAILY_CAP - len(already_selected))
+    remaining = None if uncapped else max(0, DAILY_CAP - len(already_selected))
     selected = [
         {"symbol": candidate.symbol, "side": "LONG" if candidate.side > 0 else "SHORT",
          "reference_close": candidate.close, "invalidation": candidate.stop,
@@ -199,8 +254,8 @@ def settle_paper(db, as_of, variant):
     hold = SWING_HOLD if variant in {"swing", "rolling_swing"} else HOLD
     pendings = db.execute("""
         SELECT s.day,s.symbol,s.candle_end,s.side,s.stop FROM paper_signal s
-        LEFT JOIN paper_outcome o ON o.day=s.day AND o.symbol=s.symbol
-        WHERE o.day IS NULL AND s.candle_end <= ?
+        LEFT JOIN paper_outcome o ON o.signal_at=s.candle_end AND o.symbol=s.symbol
+        WHERE o.signal_at IS NULL AND s.candle_end <= ?
     """, (as_of - (ENTRY_DELAY_HOURS + 1) * HOUR,)).fetchall()
     completed = []
     for day, symbol, signal_at, direction, stop in pendings:
@@ -217,7 +272,7 @@ def settle_paper(db, as_of, variant):
                  and contiguous(bars[:entry_index + 1]) else None)
         side = 1 if direction == "LONG" else -1
         if entry and (entry.open <= 0 or side * (entry.open - stop) <= 0):
-            completed.append((day, symbol, "invalid_entry", entry.open, entry.timestamp + HOUR, None))
+            completed.append((day, symbol, signal_at, "invalid_entry", entry.open, entry.timestamp + HOUR, None))
             continue
         if entry:
             result = simulate(bars, 0, Setup(side, stop, ()), PAPER_COST_BPS / 10_000,
@@ -225,19 +280,19 @@ def settle_paper(db, as_of, variant):
                               inverse=coin_m_symbol(symbol))
             if result is not None:
                 end, net = result
-                completed.append((day, symbol, "closed", entry.open, bars[end].timestamp + HOUR, net))
+                completed.append((day, symbol, signal_at, "closed", entry.open, bars[end].timestamp + HOUR, net))
                 continue
         if as_of >= limit + 24 * HOUR:
-            completed.append((day, symbol, "data_gap", None, as_of, None))
+            completed.append((day, symbol, signal_at, "data_gap", None, as_of, None))
     with db:
-        db.executemany("INSERT OR IGNORE INTO paper_outcome VALUES (?,?,?,?,?,?)", completed)
+        db.executemany("INSERT OR IGNORE INTO paper_outcome VALUES (?,?,?,?,?,?,?)", completed)
     return completed
 
 
 def paper_report(db):
     rows = db.execute("""
         SELECT s.symbol,o.status,o.net_r FROM paper_signal s
-        LEFT JOIN paper_outcome o ON o.day=s.day AND o.symbol=s.symbol
+        LEFT JOIN paper_outcome o ON o.signal_at=s.candle_end AND o.symbol=s.symbol
         ORDER BY o.outcome_at,s.day,s.symbol
     """).fetchall()
 

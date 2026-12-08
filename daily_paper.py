@@ -104,8 +104,8 @@ async def backfill_daily(db, target):
 async def settle_from_archive(db, as_of):
     pending = db.execute("""
         SELECT s.symbol,MIN(s.candle_end)
-        FROM paper_signal s LEFT JOIN paper_outcome o ON o.day=s.day AND o.symbol=s.symbol
-        WHERE o.day IS NULL GROUP BY s.symbol
+        FROM paper_signal s LEFT JOIN paper_outcome o ON o.signal_at=s.candle_end AND o.symbol=s.symbol
+        WHERE o.signal_at IS NULL GROUP BY s.symbol
     """).fetchall()
 
     async def get(symbol, first):
@@ -152,8 +152,9 @@ def rank_day(db, target):
         return {"status": "already_scanned", "signals": []}
     day = pakistan_day(target).isoformat()
     excluded = {row[0] for row in db.execute("""
-        SELECT s.symbol FROM paper_signal s LEFT JOIN paper_outcome o ON o.day=s.day AND o.symbol=s.symbol
-        WHERE o.day IS NULL OR s.day=?
+        SELECT s.symbol FROM paper_signal s
+        LEFT JOIN paper_outcome o ON o.signal_at=s.candle_end AND o.symbol=s.symbol
+        WHERE o.signal_at IS NULL OR s.day=?
     """, (day,))}
     context = ContextBook()
     candidates = [
