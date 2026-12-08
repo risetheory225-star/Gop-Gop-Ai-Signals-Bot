@@ -1,0 +1,385 @@
+"""Rank paper setups by estimated net R and test rolling chronological windows."""
+
+import argparse
+import csv
+import json
+import math
+import statistics
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from crypto_scanner import HOUR, HOLD, Setup, contiguous, metrics, read_candles, simulate, valid_symbol
+from strategy_scanner import (
+    DAILY_CAP, WARMUP, Candidate, ContextBook, find_candidate, pakistan_day,
+)
+
+DAY = 24 * HOUR
+THRESHOLDS = (0.0, 0.05, 0.10, 0.20, 0.35)
+MIN_CALIBRATION_TRADES = 20
+SWING_LOOKBACK = 288
+SWING_HOLD = 96
+
+
+@dataclass(frozen=True)
+class Funding:
+    times: tuple[int, ...]
+    rates: tuple[float, ...]
+
+    @classmethod
+    def load(cls, path):
+        with path.open(encoding="utf-8-sig", newline="") as file:
+            data = {}
+            for row in csv.reader(file):
+                if row and row[0].strip().isdigit():
+                    rate = float(row[1])
+                    if not math.isfinite(rate):
+                        raise ValueError(f"non-finite funding rate in {path.name}")
+                    data[int(row[0])] = rate
+        times = tuple(sorted(data))
+        if not times:
+            raise ValueError(f"no funding records in {path.name}")
+        return cls(times, tuple(data[time] for time in times))
+
+    def latest_before(self, stamp):
+        index = bisect_left(self.times, stamp) - 1
+        if index >= 0 and stamp - self.times[index] <= 12 * HOUR:
+            return self.rates[index]
+        return None
+
+    def settlements(self, entry, exit_open):
+        start = bisect_right(self.times, entry)
+        stop = bisect_right(self.times, exit_open)
+        return zip(self.times[start:stop], self.rates[start:stop])
+
+
+@dataclass(frozen=True)
+class Observation:
+    candidate: Candidate
+    features: tuple[float, ...]
+    exit_at: int | None
+    net: float | None
+    stress_net: float | None
+
+
+def setup_at(symbol, bars, index, context):
+    smc = find_candidate(symbol, bars, index, context)
+    history = bars[index - WARMUP:index]
+    current = bars[index]
+    if not contiguous([*history, current]):
+        return None
+    atr = statistics.fmean(
+        max(bar.high - bar.low, abs(bar.high - prev.close), abs(bar.low - prev.close))
+        for prev, bar in zip(history[-15:-1], history[-14:])
+    )
+    if atr <= 0 or current.close <= 0:
+        return None
+    fast = statistics.fmean(bar.close for bar in history[-12:])
+    slow = statistics.fmean(bar.close for bar in history[-48:])
+    side = 1 if fast > slow else -1
+    resistance = max(bar.high for bar in history[-20:])
+    support = min(bar.low for bar in history[-20:])
+    outside_range = current.close > resistance if side == 1 else current.close < support
+    body = side * (current.close - current.open)
+    volume = statistics.fmean(bar.volume for bar in history[-24:])
+    volume_ratio = current.volume / volume if volume > 0 else 0
+    trend = min(1.0, abs(fast - slow) / (2 * atr))
+    breakout = outside_range and body >= 0.70 * atr and trend >= 0.25 and volume_ratio >= 1.2
+    if not breakout:
+        return (smc, 0.0) if smc is not None else None
+    time = current.timestamp + HOUR
+    fundamental, positioning, event = context.at(symbol, time)
+    if event:
+        return None
+    if smc is not None:
+        return smc, 1.0
+    stop = current.close - side * 1.25 * atr
+    feature = (
+        trend, 0.0, 0.0, 0.0, 0.0, min(1.0, body / atr), min(1.0, volume_ratio / 2),
+        0.0 if fundamental is None else (1 + side * fundamental) / 2,
+        0.0 if positioning is None else (1 + side * positioning) / 2,
+        float(fundamental is not None), float(positioning is not None),
+    )
+    return Candidate(symbol, time, index, side, current.close, stop,
+                     0.45 + 0.20 * trend + 0.10 * feature[6], feature, ("volume_breakout",)), 1.0
+
+
+def swing_at(symbol, bars, index, context):
+    current = bars[index]
+    stamp = current.timestamp + HOUR
+    if stamp % DAY:
+        return None
+    history = bars[index - SWING_LOOKBACK + 1:index + 1]
+    if not contiguous(history):
+        return None
+    days = [history[i:i + 24] for i in range(0, SWING_LOOKBACK, 24)]
+    latest = days[-1]
+    atr = statistics.fmean(
+        max(max(b.high for b in day), previous[-1].close)
+        - min(min(b.low for b in day), previous[-1].close)
+        for previous, day in zip(days[:-2], days[1:-1])
+    )
+    if atr <= 0 or current.close <= 0:
+        return None
+    fast = statistics.fmean(day[-1].close for day in days[-4:-1])
+    slow = statistics.fmean(day[-1].close for day in days[:-1])
+    if abs(fast - slow) < 0.20 * atr:
+        return None
+    side = 1 if fast > slow else -1
+    prior = history[-6 * 24:-24]
+    boundary = max(b.high for b in prior) if side == 1 else min(b.low for b in prior)
+    if side * (current.close - boundary) <= 0:
+        return None
+    average_volume = statistics.fmean(sum(b.volume for b in day) for day in days[:-1])
+    relative = sum(b.volume for b in latest) / average_volume if average_volume else 0
+    if relative < 1:
+        return None
+    fundamental, positioning, risk_event = context.at(symbol, stamp)
+    if risk_event:
+        return None
+    trend = min(1.0, abs(fast - slow) / (2 * atr))
+    movement = min(1.0, side * (current.close - boundary) / atr)
+    features = (
+        trend, 0.0, 0.0, 0.0, 0.0, movement, min(1.0, relative / 2),
+        0.0 if fundamental is None else (1 + side * fundamental) / 2,
+        0.0 if positioning is None else (1 + side * positioning) / 2,
+        float(fundamental is not None), float(positioning is not None),
+    )
+    stop = current.close - 2 * side * atr
+    rule_score = 0.52 + 0.20 * trend + 0.10 * features[6]
+    return Candidate(symbol, stamp, index, side, current.close, stop, rule_score,
+                     features, ("daily_trend_breakout",)), 1.0
+
+
+def funding_cost(bars, candidate, exit_idx, funding):
+    entry_idx = candidate.index + 1
+    entry = bars[entry_idx]
+    risk = candidate.side * (entry.open - candidate.stop)
+    cost = 0.0
+    for stamp, rate in funding.settlements(entry.timestamp, bars[exit_idx].timestamp):
+        offset = (stamp - entry.timestamp) // HOUR
+        cost += candidate.side * rate * bars[entry_idx + offset].open / risk
+    return cost
+
+
+def observations(data, rates, context, friction, stress, variant, hold):
+    setup_detector = swing_at if variant == "swing" else setup_at
+    warmup = SWING_LOOKBACK if variant == "swing" else WARMUP
+    rows = []
+    for symbol, bars in data.items():
+        funding = rates.get(symbol)
+        for index in range(warmup, len(bars) - hold):
+            selected = setup_detector(symbol, bars, index, context)
+            if selected is None:
+                continue
+            candidate, breakout = selected
+            rate = funding.latest_before(candidate.at) if funding else None
+            funding_feature = (max(-1.0, min(1.0, candidate.side * rate / 0.0005))
+                               if rate is not None else 0.0)
+            features = (
+                *candidate.features, breakout, funding_feature,
+                float(rate is not None), candidate.rule_score,
+            )
+            setup = Setup(candidate.side, candidate.stop, candidate.features)
+            simulated = simulate(bars, index, setup, friction, hold=hold)
+            stressed = simulate(bars, index, setup, stress, hold=hold)
+            if simulated is None or stressed is None:
+                rows.append(Observation(candidate, features, None, None, None))
+                continue
+            exit_idx, net = simulated
+            cost = funding_cost(bars, candidate, exit_idx, funding) if funding else 0.0
+            rows.append(Observation(candidate, features, bars[exit_idx].timestamp + HOUR,
+                                    net - cost, stressed[1] - cost))
+    return sorted(rows, key=lambda row: (row.candidate.at, row.candidate.symbol))
+
+
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def ridge(training, penalty=0.06):
+    if len(training) < 100:
+        return None
+    size = len(training[0].features) + 1
+    matrix = [[0.0] * (size + 1) for _ in range(size)]
+    for row in training:
+        inputs = (1.0, *row.features)
+        target = max(-3.0, min(3.0, row.net))
+        for i, x in enumerate(inputs):
+            for j in range(i + 1):
+                matrix[i][j] += x * inputs[j]
+            matrix[i][-1] += x * target
+    for i in range(size):
+        for j in range(i):
+            matrix[j][i] = matrix[i][j]
+        if i:
+            matrix[i][i] += penalty * len(training)
+    for column in range(size):
+        pivot = max(range(column, size), key=lambda i: abs(matrix[i][column]))
+        matrix[column], matrix[pivot] = matrix[pivot], matrix[column]
+        base = matrix[column][column]
+        if abs(base) < 1e-12:
+            return None
+        matrix[column] = [value / base for value in matrix[column]]
+        for i in range(size):
+            if i != column:
+                factor = matrix[i][column]
+                matrix[i] = [a - factor * b for a, b in zip(matrix[i], matrix[column])]
+    return [row[-1] for row in matrix]
+
+
+def replay(rows, estimate, cutoff):
+    by_time = defaultdict(list)
+    for row in rows:
+        predicted = estimate(row)
+        if predicted >= cutoff:
+            by_time[row.candidate.at].append((predicted, row))
+    daily = defaultdict(set)
+    active = {}
+    fills = []
+    for time, ranked in sorted(by_time.items()):
+        day = daily[pakistan_day(time)]
+        for _, row in sorted(ranked, key=lambda item: (-item[0], item[1].candidate.symbol)):
+            symbol = row.candidate.symbol
+            if len(day) >= DAILY_CAP:
+                break
+            if symbol in day or time < active.get(symbol, 0):
+                continue
+            day.add(symbol)
+            if row.exit_at is not None:
+                active[symbol] = row.exit_at
+                fills.append(row)
+    return fills, [len(day) for day in daily.values()]
+
+
+def report(fills, daily, stress=False):
+    ordered = sorted(fills, key=lambda row: row.exit_at)
+    outcome = metrics([(None, row.stress_net if stress else row.net) for row in ordered])
+    outcome["signals"] = sum(daily)
+    outcome["days_with_signals"] = sum(count > 0 for count in daily)
+    outcome["max_signals_per_day"] = max(daily, default=0)
+    return outcome
+
+
+def select_threshold(validation, estimate):
+    choices = []
+    for cutoff in THRESHOLDS:
+        fills, _ = replay(validation, estimate, cutoff)
+        normal = sum(row.net for row in fills)
+        stress = sum(row.stress_net for row in fills)
+        if len(fills) >= MIN_CALIBRATION_TRADES and normal > 0 and stress > 0:
+            choices.append((stress / math.sqrt(len(fills)), cutoff))
+    return max(choices)[1] if choices else None
+
+
+def evaluate(data, rates, context, friction, stress, variant):
+    hold = SWING_HOLD if variant == "swing" else HOLD
+    rows = observations(data, rates, context, friction, stress, variant, hold)
+    start = max(bars[0].timestamp for bars in data.values())
+    end = min(bars[-1].timestamp for bars in data.values()) + HOUR
+    test = start + (365 + 60) * DAY
+    if end - test < 30 * DAY:
+        raise ValueError("need at least 455 days of shared market history")
+    baseline_fills, model_fills, baseline_daily, model_daily, folds = [], [], [], [], []
+    while end - test >= 30 * DAY:
+        stop = min(test + 60 * DAY, end)
+        validation_start = test - 60 * DAY
+        training_start = validation_start - 365 * DAY
+        training = [
+            row for row in rows if training_start <= row.candidate.at < validation_start
+            and row.exit_at is not None and row.exit_at < validation_start
+        ]
+        validation = [row for row in rows if validation_start <= row.candidate.at < test - hold * HOUR]
+        evaluation = [row for row in rows if test <= row.candidate.at < stop - hold * HOUR]
+        weights = ridge(training)
+        cutoff = None
+        if weights is not None:
+            def estimate(row):
+                return dot(weights, (1.0, *row.features))
+
+            cutoff = select_threshold(validation, estimate)
+            if cutoff is not None:
+                fills, daily = replay(evaluation, estimate, cutoff)
+                model_fills.extend(fills)
+                model_daily.extend(daily)
+        fills, daily = replay(evaluation, lambda row: row.candidate.rule_score, 0.60)
+        baseline_fills.extend(fills)
+        baseline_daily.extend(daily)
+        folds.append({
+            "test_start_utc": utc(test), "test_end_utc": utc(stop),
+            "training_rows": len(training), "calibration_candidates": len(validation),
+            "ai_minimum_expected_r": cutoff,
+        })
+        test = stop
+
+    return {
+        "variant": variant,
+        "maximum_hold_hours": hold,
+        "coverage_utc": [utc(start), utc(end)],
+        "symbols": sorted(data),
+        "funding_symbols": sorted(rates),
+        "funding_valuation": "archive rates at estimated hourly open notional",
+        "fundamentals_supplied": bool(context.series),
+        "cost_bps_per_side": round(friction * 10_000, 3),
+        "stress_cost_bps_per_side": round(stress * 10_000, 3),
+        "daily_zone": "Asia/Karachi",
+        "folds": folds,
+        "rules": report(baseline_fills, baseline_daily),
+        "rules_stress": report(baseline_fills, baseline_daily, stress=True),
+        "ai": report(model_fills, model_daily),
+        "ai_stress": report(model_fills, model_daily, stress=True),
+    }
+
+
+def utc(stamp):
+    return datetime.fromtimestamp(stamp / 1000, timezone.utc).isoformat()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--csv-dir", type=Path, required=True)
+    parser.add_argument("--funding-dir", type=Path)
+    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT"])
+    parser.add_argument("--context", type=Path)
+    parser.add_argument("--years", type=int, choices=(2, 5), default=2)
+    parser.add_argument("--cost-bps", type=float, default=8)
+    parser.add_argument("--stress-bps", type=float, default=12)
+    parser.add_argument("--variant", choices=("hourly", "swing"), default="hourly")
+    args = parser.parse_args()
+    if not all(valid_symbol(symbol) for symbol in args.symbols):
+        parser.error("invalid symbol")
+    if not all(math.isfinite(n) and n >= 0 for n in (args.cost_bps, args.stress_bps)):
+        parser.error("costs must be finite and nonnegative")
+    if args.stress_bps < args.cost_bps:
+        parser.error("stress cost must be at least the base cost")
+    data = {}
+    rates = {}
+    try:
+        for symbol in sorted(set(args.symbols)):
+            with (args.csv_dir / f"{symbol}.csv").open(encoding="utf-8-sig", newline="") as file:
+                bars = read_candles(csv.reader(file))
+            if len(bars) <= WARMUP + HOLD:
+                raise ValueError(f"insufficient candle data for {symbol}")
+            cutoff = bars[-1].timestamp + HOUR - round(args.years * 365.25 * DAY)
+            data[symbol] = [bar for bar in bars if bar.timestamp >= cutoff]
+            if args.funding_dir:
+                rates[symbol] = Funding.load(args.funding_dir / f"{symbol}.csv")
+        if rates:
+            for symbol, rate in rates.items():
+                first, last = data[symbol][0].timestamp, data[symbol][-1].timestamp
+                relevant = [stamp for stamp in rate.times if first - DAY <= stamp <= last + DAY]
+                if (not relevant or relevant[0] > first + DAY or relevant[-1] < last - DAY
+                        or any(b - a > DAY for a, b in zip(relevant, relevant[1:]))):
+                    raise ValueError(f"incomplete funding history for {symbol}")
+        result = evaluate(data, rates, ContextBook(args.context),
+                          args.cost_bps / 10_000, args.stress_bps / 10_000, args.variant)
+    except (OSError, ValueError, KeyError) as error:
+        parser.exit(1, f"Backtest: {error}\n")
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
