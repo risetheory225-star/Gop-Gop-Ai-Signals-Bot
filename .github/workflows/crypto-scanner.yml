@@ -1,0 +1,79 @@
+name: Crypto Scanner
+on: workflow_dispatch
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Binance candles and send Telegram summary
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          PAIR_CODE: ${{ secrets.TELEGRAM_PAIR_CODE }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode
+          from urllib.request import urlopen
+
+          def request_json(url, service, data=None):
+              try:
+                  with urlopen(url, data=data, timeout=20) as response:
+                      return json.load(response)
+              except HTTPError as error:
+                  raise SystemExit(f"{service} HTTP error {error.code}") from None
+              except (URLError, TimeoutError):
+                  raise SystemExit(f"{service} se connection nahi hua.") from None
+
+          token = os.environ["BOT_TOKEN"]
+          code = os.environ["PAIR_CODE"]
+          if not token or not code:
+              raise SystemExit("GitHub mein dono Telegram secrets check karo.")
+
+          def telegram(method, **fields):
+              url = f"https://api.telegram.org/bot{token}/{method}"
+              result = request_json(url, "Telegram", urlencode(fields).encode())
+              return result["result"]
+
+          chat_id = None
+          for update in reversed(telegram("getUpdates", limit=100)):
+              message = update.get("message", {})
+              chat = message.get("chat", {})
+              if chat.get("type") == "private" and message.get("text") == code:
+                  chat_id = chat["id"]
+                  break
+          if chat_id is None:
+              raise SystemExit("Bot ki private chat mein pair code dobara bhejo.")
+
+          lines = ["TEST | Crypto Scanner | Binance Futures | 1H"]
+          for symbol in ("BTCUSDT", "ETHUSDT"):
+              params = urlencode({"symbol": symbol, "interval": "1h", "limit": 30})
+              url = f"https://fapi.binance.com/fapi/v1/klines?{params}"
+              candles = request_json(url, "Binance")
+              now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+              closed = [candle for candle in candles if candle[6] < now_ms]
+              if len(closed) < 20:
+                  raise SystemExit(f"{symbol}: 20 closed candles nahi milin.")
+
+              prices = [float(candle[4]) for candle in closed[-20:]]
+              average = sum(prices) / len(prices)
+              latest = prices[-1]
+              if latest > average:
+                  status = "Above 20-candle average"
+              elif latest < average:
+                  status = "Below 20-candle average"
+              else:
+                  status = "At 20-candle average"
+
+              close_time = datetime.fromtimestamp(closed[-1][6] / 1000, timezone.utc)
+              lines.append(f"{symbol} | Close {latest:g} | {status}")
+              lines.append(f"Candle close {close_time:%Y-%m-%d %H:%M:%S} UTC")
+
+          summary = "\n".join(lines)
+          print(summary)
+          telegram("sendMessage", chat_id=chat_id, text=summary)
+          print("Telegram summary sent.")
+          PY
