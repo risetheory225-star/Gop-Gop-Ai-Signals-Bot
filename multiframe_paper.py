@@ -6,30 +6,32 @@ import json
 import math
 import os
 import sqlite3
+import statistics
 import time
+import zipfile
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlencode
 from urllib.request import urlopen
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from crypto_scanner import HOUR, Candle, coin_m_symbol
+from crypto_scanner import HOUR, Candle, archived_candles, coin_m_symbol, monthly_periods
 from intraday_paper import market_universe
 from live_scanner import COIN_M_MARKET, MARKET, PAPER_COST_BPS
 from paper_telegram import market_label, pkt, recipient, telegram
 from strategy_scanner import ContextBook
-from walk_forward import AUDIT_MIN_RELATIVE_VOLUME, DAY, RELATIVE_VOLUME_INDEX, swing_daily
+from walk_forward import DAY
 
 MINUTE = 60_000
-WEEK = 7 * DAY
-MONDAY = 4 * DAY  # 1970-01-05 00:00 UTC
 PKT_OFFSET = 5 * HOUR
 DAILY_LIMIT = 10
 ALERT_WINDOW = DAY // DAILY_LIMIT
 RANK_DELAY = 20_000
-ENTRY_TTL = 15 * MINUTE
-MIN_SCORE = 0.72
+ENTRY_TTL = HOUR
+MAX_HOLD = 6 * HOUR
+MIN_SCORE = 0.65
 SIDE_COST = PAPER_COST_BPS / 10_000
 BASE = {"1m": MINUTE, "1h": HOUR, "1d": DAY}
 FORMATS = {
@@ -40,7 +42,9 @@ FORMATS = {
     "1w": ("1d", 7),
 }
 LOOKBACK = 12
-SEED_LIMIT = {"1m": 390, "1h": 90, "1d": 98}
+SCAN_FRAMES = tuple(frame for frame in FORMATS if frame not in {"1m", "2m", "3m", "1w"})
+CONTEXT_FRAMES = ("30m", "1h", "2h", "3h", "4h", "6h", "1d")
+SEED_LIMIT = {"1m": 720, "1h": 90, "1d": 98}
 VERIFY_SYMBOLS = {"BTCUSDT", "BTCUSD_PERP", "XAUUSDT"}
 
 
@@ -67,10 +71,11 @@ def open_db(path):
         CREATE TABLE IF NOT EXISTS telegram_recipient (
             slot INTEGER PRIMARY KEY CHECK (slot=1), sealed_id BLOB NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS mtf_candidate (
+        CREATE TABLE IF NOT EXISTS mtf_intraday_candidate (
             closed INTEGER NOT NULL, symbol TEXT NOT NULL, frame TEXT NOT NULL,
-            side INTEGER NOT NULL, reference REAL NOT NULL, stop REAL NOT NULL,
-            score REAL NOT NULL, relative_volume REAL NOT NULL,
+            side INTEGER NOT NULL, low REAL NOT NULL, high REAL NOT NULL, stop REAL NOT NULL,
+            tp1 REAL NOT NULL, tp2 REAL NOT NULL, score REAL NOT NULL,
+            relative_volume REAL NOT NULL, factors TEXT NOT NULL,
             PRIMARY KEY(closed,symbol,frame)
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS mtf_alert (
@@ -111,19 +116,6 @@ def save_bar(db, symbol, frame, bar):
                        bar.volume)).rowcount
 
 
-def aggregate(db, symbol, base, count, close):
-    period = BASE[base] * count
-    start = close - period
-    rows = db.execute("""
-        SELECT opened,open,high,low,close,volume FROM mtf_candle
-        WHERE symbol=? AND frame=? AND opened>=? AND opened<? ORDER BY opened
-    """, (symbol, base, start, close)).fetchall()
-    if [row[0] for row in rows] != list(range(start, close, BASE[base])):
-        return None
-    return Candle(start, rows[0][1], max(r[2] for r in rows), min(r[3] for r in rows),
-                  rows[-1][4], sum(r[5] for r in rows))
-
-
 def queue(db, key, body):
     db.execute("INSERT OR IGNORE INTO mtf_outbox(id,body) VALUES (?,?)", (key, body))
 
@@ -141,68 +133,74 @@ def acceptable_fill(symbol, side, entry, stop, tp1, tp2):
             and trade_r(symbol, side, entry, stop, tp2) >= 1.25)
 
 
-def entry_plan(symbol, side, reference, stop):
-    risk = abs(reference - stop)
-    low, high = reference - risk / 8, reference + risk / 8
-    tp1, tp2 = reference + side * risk, reference + side * 2 * risk
-    if all(acceptable_fill(symbol, side, entry, stop, tp1, tp2) for entry in (low, high)):
-        return low, high, tp1, tp2
-
-
 def select_alert(db, now):
     slot = (now + PKT_OFFSET) // ALERT_WINDOW
     cutoff = (now - RANK_DELAY) // MINUTE * MINUTE
     with db:
-        db.execute("DELETE FROM mtf_candidate WHERE closed < ?", (cutoff,))
+        db.execute("DELETE FROM mtf_intraday_candidate WHERE closed < ?", (cutoff,))
         if db.execute("SELECT 1 FROM mtf_alert WHERE slot=?", (slot,)).fetchone():
             return
         candidate = db.execute("""
-            SELECT c.symbol,c.frame,c.closed,c.side,c.reference,c.stop
-            FROM mtf_candidate c WHERE c.closed=? AND NOT EXISTS (
+            SELECT c.symbol,c.frame,c.closed,c.side,c.low,c.high,c.stop,c.tp1,c.tp2,c.factors
+            FROM mtf_intraday_candidate c WHERE c.closed=? AND NOT EXISTS (
                 SELECT 1 FROM mtf_alert a JOIN mtf_signal s USING(symbol,frame,closed)
                 WHERE a.symbol=c.symbol AND s.state IN ('pending','open')
             ) ORDER BY c.score DESC,c.relative_volume DESC,c.symbol,c.frame LIMIT 1
         """, (cutoff,)).fetchone()
         if candidate is None:
             return
-        symbol, frame, closed, side, reference, stop = candidate
-        low, high, tp1, tp2 = entry_plan(symbol, side, reference, stop)
+        symbol, frame, closed, side, low, high, stop, tp1, tp2, factors = candidate
         expires = cutoff + ENTRY_TTL
         db.execute("INSERT INTO mtf_signal(symbol,frame,closed,side,stop) VALUES (?,?,?,?,?)",
                    (symbol, frame, closed, side, stop))
         db.execute("""INSERT INTO mtf_alert(slot,symbol,frame,closed,low,high,tp1,tp2,expires)
                       VALUES (?,?,?,?,?,?,?,?,?)""", (slot, symbol, frame, closed, low, high, tp1, tp2, expires))
         direction = "LONG" if side > 0 else "SHORT"
-        queue(db, f"quality:{slot}",
-              f"PAPER SIGNAL | {market_label(symbol)} | {frame} | {direction}\n"
-              f"Entry zone: {low:.10g} – {high:.10g}\n"
+        queue(db, f"intraday:{slot}",
+              f"INTRADAY PAPER SIGNAL | {market_label(symbol)} | {frame} | {direction}\n"
+              f"Entry on retest: {low:.10g} – {high:.10g}\n"
               f"Stop loss: {stop:.10g}\nTP1: {tp1:.10g} | TP2: {tp2:.10g}\n"
-              f"Entry valid until {pkt(expires)}. Skip if price stays outside the zone.\n"
+              f"Entry valid until {pkt(expires)}. No chase if the zone is missed.\n"
+              f"Planned hold: 2–6h. Stop or target can close it sooner.\n"
+              f"Setup: {factors}\n"
               "Paper only. No live order.")
 
 
 def settle(db, symbol, bar):
     active = db.execute("""
         SELECT s.frame,s.closed,s.side,s.stop,s.entry,s.updated,
-               a.slot,a.low,a.high,a.tp1,a.tp2,a.expires,a.activated,a.filled,a.tp1_hit
+               a.slot,a.low,a.high,a.tp1,a.tp2,a.expires,a.activated,a.filled,a.tp1_hit,
+               EXISTS (SELECT 1 FROM mtf_outbox o WHERE o.id='intraday:' || a.slot)
         FROM mtf_signal s LEFT JOIN mtf_alert a USING(symbol,frame,closed)
         WHERE s.symbol=? AND s.state IN ('pending','open')
     """, (symbol,)).fetchall()
-    for frame, closed, side, stop, entry, updated, slot, low, high, tp1, tp2, valid, start, filled, partial in active:
+    for frame, closed, side, stop, entry, updated, slot, low, high, tp1, tp2, valid, start, filled, partial, intraday in active:
         planned = closed + MINUTE
         if bar.timestamp < planned or (updated is not None and bar.timestamp <= updated):
             continue
         source, count = FORMATS[frame]
         outcome, state = None, "open"
         exit_price, exit_reason = None, None
+        retest_bar = False
         if slot is not None and entry is None:
             if bar.timestamp >= valid:
                 state = "no_fill"
-            elif (start is None or bar.timestamp < start or not low <= bar.open <= high
-                  or not acceptable_fill(symbol, side, bar.open, stop, tp1, tp2)):
+                exit_reason = "entry_expired"
+            elif start is None or bar.timestamp < start:
                 continue
             else:
-                entry, filled = bar.open, bar.timestamp
+                offer = bar.open
+                if intraday and side * (bar.open - stop) <= 0:
+                    state, exit_reason = "no_fill", "gap_past_stop"
+                else:
+                    if intraday and not low <= offer <= high:
+                        near = high if side == 1 else low
+                        if not (low <= bar.high and bar.low <= high and side * (offer - near) > 0):
+                            continue
+                        offer, retest_bar = near, True
+                    if not low <= offer <= high or not acceptable_fill(symbol, side, offer, stop, tp1, tp2):
+                        continue
+                    entry, filled = offer, bar.timestamp
         elif ((entry is None and bar.timestamp != planned)
               or (updated is not None and bar.timestamp != updated + MINUTE)):
             state = "data_gap"
@@ -213,14 +211,15 @@ def settle(db, symbol, bar):
                 entry = bar.open
 
         if state == "open":
-            expiry = (filled if slot is not None else planned) + 4 * BASE[source] * count
+            maximum_hold = MAX_HOLD if intraday else 4 * BASE[source] * count
+            expiry = (filled if slot is not None else planned) + maximum_hold
             target = tp2 if slot is not None else entry + 2 * side * abs(entry - stop)
             hit_stop = bar.low <= stop if side > 0 else bar.high >= stop
             hit_target = bar.high >= target if side > 0 else bar.low <= target
             if hit_stop:
                 exit_price = min(stop, bar.open) if side > 0 else max(stop, bar.open)
                 exit_reason = "stop"
-            else:
+            elif not retest_bar:
                 if slot is not None and (bar.high >= tp1 if side > 0 else bar.low <= tp1):
                     partial = 1
                 if hit_target:
@@ -246,31 +245,154 @@ def settle(db, symbol, bar):
                                   "net_r": outcome, "estimated_cost_bps_per_side": PAPER_COST_BPS}), flush=True)
 
 
+def frame_history(db, symbol, frame, end, length):
+    base, count = FORMATS[frame]
+    step = BASE[base]
+    duration = step * count
+    end = end // duration * duration
+    start = end - length * duration
+    rows = db.execute("""
+        SELECT opened,open,high,low,close,volume FROM mtf_candle
+        WHERE symbol=? AND frame=? AND opened>=? AND opened<? ORDER BY opened
+    """, (symbol, base, start, end)).fetchall()
+    if len(rows) != count * length or any(row[0] != start + i * step for i, row in enumerate(rows)):
+        return []
+    candles = []
+    for i in range(0, len(rows), count):
+        batch = rows[i:i + count]
+        candles.append(Candle(batch[0][0], batch[0][1], max(row[2] for row in batch),
+                              min(row[3] for row in batch), batch[-1][4], sum(row[5] for row in batch)))
+    return candles
+
+
+def average_range(bars):
+    return statistics.fmean(max(bar.high, prev.close) - min(bar.low, prev.close)
+                            for prev, bar in zip(bars, bars[1:]))
+
+
+def structure_plan(symbol, bars, contexts):
+    current, history = bars[-1], bars[:-1]
+    atr = average_range(history)
+    if atr <= 0:
+        return
+    nearby = contexts.get("30m") or contexts.get("1h")
+    if not nearby:
+        return
+    intraday_range = average_range(nearby)
+    if intraday_range <= 0:
+        return
+    previous_liquidity = history[-9:-3]
+    sweeps = bars[-3:]
+    swept_low = min(bar.low for bar in sweeps)
+    swept_high = max(bar.high for bar in sweeps)
+    floor = min(bar.low for bar in previous_liquidity)
+    ceiling = max(bar.high for bar in previous_liquidity)
+    bullish = swept_low < floor < current.close
+    bearish = swept_high > ceiling > current.close
+    if bullish == bearish:
+        return
+    side = 1 if bullish else -1
+    if side * (current.close - current.open) < 0.15 * atr:
+        return
+    trend_votes = []
+    for series in contexts.values():
+        drift = statistics.fmean(bar.close for bar in series[-2:]) - statistics.fmean(bar.close for bar in series)
+        trend_votes.append(side * drift > 0)
+    if not trend_votes or sum(trend_votes) * 2 <= len(trend_votes):
+        return
+    volume = statistics.fmean(bar.volume for bar in history)
+    relative = current.volume / volume if volume else 0
+    if relative < 1.1:
+        return
+
+    zones = []
+    blocks = []
+    for i in range(2, len(bars)):
+        before, impulse, after = bars[i - 2:i + 1]
+        if side * (impulse.close - impulse.open) < 0.45 * atr:
+            continue
+        gap_low, gap_high = (before.high, after.low) if side == 1 else (after.high, before.low)
+        future = bars[i + 1:]
+        if gap_high - gap_low >= 0.08 * atr:
+            if all(bar.close > gap_low if side == 1 else bar.close < gap_high for bar in future):
+                zones.append((gap_low, gap_high))
+        opposing = side * (before.close - before.open) < 0
+        breaks_origin = impulse.close > before.high if side == 1 else impulse.close < before.low
+        if opposing and breaks_origin and all(
+            bar.close > before.low if side == 1 else bar.close < before.high for bar in bars[i:]
+        ):
+            blocks.append((before.low, before.high))
+
+    reference = current.close
+    stop_buffer = max(0.18 * atr, 0.14 * intraday_range)
+    structure = swept_low if side == 1 else swept_high
+    liquidity = set()
+    for series in [bars, *contexts.values()]:
+        for prev, bar, following in zip(series, series[1:], series[2:]):
+            if side == 1 and bar.high > max(prev.high, following.high):
+                liquidity.add(bar.high)
+            elif side == -1 and bar.low < min(prev.low, following.low):
+                liquidity.add(bar.low)
+    levels = sorted(liquidity, reverse=side < 0)
+
+    best = None
+    for low, high, label in [*(z + ("FVG",) for z in zones), *(z + ("OB",) for z in blocks)]:
+        if not (high < reference if side == 1 else low > reference):
+            continue
+        near = high if side == 1 else low
+        mid = (low + high) / 2
+        # Use the nearer half of the zone. Far-away zones are unlikely retests.
+        if not 0 < side * (reference - near) <= 0.85 * intraday_range:
+            continue
+        low, high = sorted((near, mid))
+        boundary = min(structure, low) if side == 1 else max(structure, high)
+        stop = boundary - side * stop_buffer
+        has_overlap = any(a <= high and b >= low for a, b in (blocks if label == "FVG" else zones))
+        tp1 = tp2 = None
+        for level in levels:
+            target = level - side * 0.05 * intraday_range
+            if not 1.25 * intraday_range <= side * (target - near) <= 4.5 * intraday_range:
+                continue
+            if min(low, high, stop, target) <= 0 or any(side * (entry - stop) <= 0 for entry in (low, high)):
+                continue
+            returns = [trade_r(symbol, side, entry, stop, target) for entry in (low, high)]
+            if tp1 is None and min(returns) >= 0.5:
+                tp1 = target
+            elif (tp1 is not None and side * (target - near) >= 2 * intraday_range
+                  and side * (target - tp1) >= 0.25 * intraday_range
+                  and all(acceptable_fill(symbol, side, entry, stop, tp1, target) for entry in (low, high))):
+                tp2 = target
+                break
+        if tp2 is None:
+            continue
+        score = (0.35 + 0.20 * sum(trend_votes) / len(trend_votes)
+                 + 0.10 * min(relative / 2, 1) + 0.08 * has_overlap
+                 + 0.10 * (1 - side * (reference - near) / intraday_range)
+                 + 0.12 * min(min(trade_r(symbol, side, e, stop, tp2) for e in (low, high)) / 3, 1))
+        factors = f"Liquidity sweep + {'FVG/OB overlap' if has_overlap else label} retest + trend confirmation"
+        plan = (side, low, high, stop, tp1, tp2, score, relative, factors)
+        if best is None or score > best[6]:
+            best = plan
+    return best
+
+
 def rank_close(db, symbol, frame, end, context):
     base, count = FORMATS[frame]
-    duration = BASE[base] * count
-    anchor = MONDAY if duration == WEEK else 0
-    if (end - anchor) % duration:
+    if end % (BASE[base] * count):
         return
-    if db.execute("""
-        SELECT 1 FROM mtf_signal WHERE symbol=? AND frame=? AND state IN ('pending','open')
-    """, (symbol, frame)).fetchone():
+    bars = frame_history(db, symbol, frame, end, LOOKBACK)
+    if not bars or context.at(symbol, end)[2]:
         return
-    aggregates = [aggregate(db, symbol, base, count, close)
-                  for close in range(end - (LOOKBACK - 1) * duration, end + duration, duration)]
-    if any(bar is None for bar in aggregates):
-        return
-    found = swing_daily(symbol, aggregates, LOOKBACK - 1, context, require_utc_close=False, period=duration)
-    if found is None:
-        return
-    candidate, _ = found
-    relative_volume = candidate.features[RELATIVE_VOLUME_INDEX]
-    if (candidate.rule_score < MIN_SCORE or relative_volume < AUDIT_MIN_RELATIVE_VOLUME / 2
-            or not entry_plan(symbol, candidate.side, candidate.close, candidate.stop)):
-        return
-    db.execute("""INSERT OR IGNORE INTO mtf_candidate VALUES (?,?,?,?,?,?,?,?)""",
-               (end, symbol, frame, candidate.side, candidate.close, candidate.stop,
-                candidate.rule_score, relative_volume))
+    # Fully closed candles only. Any available daily context votes alongside
+    # the intraday trend, with at least one 30m or 1h series required.
+    contexts = {item: series for item in CONTEXT_FRAMES if item != frame
+                if (series := frame_history(db, symbol, item, end, 6))}
+    if frame in ("30m", "1h"):
+        contexts[frame] = bars[-6:]
+    plan = structure_plan(symbol, bars, contexts)
+    if plan is not None and plan[6] >= MIN_SCORE:
+        db.execute("""INSERT OR IGNORE INTO mtf_intraday_candidate VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (end, symbol, frame, *plan))
 
 
 def ingest(db, item, frames, context):
@@ -366,12 +488,47 @@ async def backfill(db, symbols, frames):
             except OSError as error:
                 status = getattr(error, "code", None)
                 if status in {401,403,429,451}:
-                    print(f"REST seed paused (HTTP {status}); retaining received closed candles.", flush=True)
+                    print(f"REST seed paused (HTTP {status}); trying public archives.", flush=True)
+                    await archive_backfill(db, symbols, bases, cutoff)
                     return
                 continue
             with db:
                 for bar in bars:
                     save_bar(db,symbol,base,bar)
+
+
+async def archive_backfill(db, symbols, bases, cutoff):
+    today = datetime.fromtimestamp(cutoff / 1000, timezone.utc).date()
+    days = [(today - timedelta(days=i)).isoformat() for i in (3, 2, 1)]
+    months = tuple(monthly_periods(today, 2))
+    month_days = [(today - timedelta(days=i)).isoformat() for i in range(today.day - 1, 0, -1)]
+    pending = asyncio.Queue()
+    for symbol in sorted(symbols, key=lambda name: (name not in VERIFY_SYMBOLS, name)):
+        for base in bases:
+            pending.put_nowait((symbol, base))
+
+    async def seed():
+        loaded = 0
+        while not pending.empty():
+            symbol, base = pending.get_nowait()
+            # Fetch whole archive files without delaying the live WebSocket tasks.
+            try:
+                if base == "1d":
+                    bars = await asyncio.to_thread(archived_candles, symbol, months, "monthly", base)
+                    bars += await asyncio.to_thread(archived_candles, symbol, month_days, "daily", base)
+                else:
+                    dates = days[-1:] if base == "1m" else days
+                    bars = await asyncio.to_thread(archived_candles, symbol, dates, "daily", base)
+            except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+                continue
+            with db:
+                for bar in bars:
+                    if bar.timestamp + BASE[base] <= cutoff and bar.timestamp % BASE[base] == 0:
+                        loaded += save_bar(db, symbol, base, bar)
+        return loaded
+
+    totals = await asyncio.gather(*(seed() for _ in range(6)))
+    print(f"Public archive seed added {sum(totals)} closed candles.", flush=True)
 
 
 def pair_from_file(path, token, pair):
@@ -393,13 +550,13 @@ async def deliver(db, path, token, pair):
             print(f"Telegram pairing pending: {error}", flush=True)
             await asyncio.sleep(30)
     print("Telegram private chat verified.", flush=True)
-    print(f"Ranked paper alerts enabled: up to {DAILY_LIMIT} per Pakistan day; result messages disabled.", flush=True)
+    print(f"5m–1D intraday paper alerts enabled: up to {DAILY_LIMIT} per Pakistan day; result messages disabled.", flush=True)
     while True:
         now = time.time_ns() // 1_000_000
         select_alert(db, now)
         slot = (now + PKT_OFFSET) // ALERT_WINDOW
         queued = db.execute("""SELECT o.id,o.body FROM mtf_alert a JOIN mtf_outbox o
-                               ON o.id='quality:' || a.slot WHERE a.slot=? AND o.sent=0
+                               ON o.id='intraday:' || a.slot WHERE a.slot=? AND o.sent=0
                                AND a.expires > ?""", (slot, now + MINUTE)).fetchone()
         if queued:
             key, message = queued
@@ -454,7 +611,7 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db",default="multiframe_paper.sqlite")
-    parser.add_argument("--frames",nargs="+",choices=tuple(FORMATS),default=tuple(FORMATS))
+    parser.add_argument("--frames",nargs="+",choices=SCAN_FRAMES,default=SCAN_FRAMES)
     parser.add_argument("--rest-seed",action="store_true")
     parser.add_argument("--check",action="store_true")
     try:
