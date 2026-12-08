@@ -13,7 +13,8 @@ from pathlib import Path
 
 from crypto_scanner import Candle, HOUR, HOLD, Setup, contiguous, metrics, read_candles, simulate, valid_symbol
 from strategy_scanner import (
-    DAILY_CAP, WARMUP, Candidate, ContextBook, find_candidate, intraday_session_day, pakistan_day,
+    DAILY_CAP, FEATURE_NAMES, WARMUP, Candidate, ContextBook, find_candidate, intraday_session_day,
+    pakistan_day,
 )
 
 DAY = 24 * HOUR
@@ -21,6 +22,8 @@ THRESHOLDS = (0.0, 0.05, 0.10, 0.20, 0.35)
 MIN_CALIBRATION_TRADES = 20
 SWING_LOOKBACK = 288
 SWING_HOLD = 96
+AUDIT_MIN_RELATIVE_VOLUME = 1.4
+RELATIVE_VOLUME_INDEX = FEATURE_NAMES.index("relative_volume")
 
 
 @dataclass(frozen=True)
@@ -280,6 +283,7 @@ def report(fills, daily, stress=False):
     outcome["signals"] = sum(daily)
     outcome["days_with_signals"] = sum(count > 0 for count in daily)
     outcome["max_signals_per_day"] = max(daily, default=0)
+    outcome["average_net_r"] = round(outcome["net_r"] / len(fills), 3) if fills else None
     return outcome
 
 
@@ -294,7 +298,8 @@ def select_threshold(validation, estimate, session_key=pakistan_day):
     return max(choices)[1] if choices else None
 
 
-def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, intraday=False):
+def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, intraday=False,
+             volume_check=False):
     hold = SWING_HOLD if variant == "swing" else HOLD
     buffer = (hold + entry_delay) * HOUR
     rows = observations(data, rates, context, friction, stress, variant, hold, entry_delay, intraday)
@@ -305,6 +310,7 @@ def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, int
     if end - test < 30 * DAY:
         raise ValueError("need at least 455 days of shared market history")
     baseline_fills, model_fills, baseline_daily, model_daily, folds = [], [], [], [], []
+    volume_fills, volume_daily = [], []
     while end - test >= 30 * DAY:
         stop = min(test + 60 * DAY, end)
         validation_start = test - 60 * DAY
@@ -317,26 +323,40 @@ def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, int
         evaluation = [row for row in rows if test <= row.candidate.at < stop - buffer]
         weights = ridge(training)
         cutoff = None
+        fold_ai_fills, fold_ai_days = [], []
         if weights is not None:
             def estimate(row):
                 return dot(weights, (1.0, *row.features))
 
             cutoff = select_threshold(validation, estimate, session_key)
             if cutoff is not None:
-                fills, daily = replay(evaluation, estimate, cutoff, session_key)
-                model_fills.extend(fills)
-                model_daily.extend(daily)
+                fold_ai_fills, fold_ai_days = replay(evaluation, estimate, cutoff, session_key)
+                model_fills.extend(fold_ai_fills)
+                model_daily.extend(fold_ai_days)
         fills, daily = replay(evaluation, lambda row: row.candidate.rule_score, 0.60, session_key)
         baseline_fills.extend(fills)
         baseline_daily.extend(daily)
-        folds.append({
+        fold = {
             "test_start_utc": utc(test), "test_end_utc": utc(stop),
             "training_rows": len(training), "calibration_candidates": len(validation),
             "ai_minimum_expected_r": cutoff,
-        })
+            "rules_outcome": report(fills, daily),
+            "ai_outcome": report(fold_ai_fills, fold_ai_days),
+        }
+        if volume_check:
+            stronger_volume = [
+                row for row in evaluation
+                if row.candidate.features[RELATIVE_VOLUME_INDEX] >= AUDIT_MIN_RELATIVE_VOLUME / 2
+            ]
+            selected, volume_days = replay(stronger_volume, lambda row: row.candidate.rule_score,
+                                           0.60, session_key)
+            volume_fills.extend(selected)
+            volume_daily.extend(volume_days)
+            fold["stronger_volume_outcome"] = report(selected, volume_days)
+        folds.append(fold)
         test = stop
 
-    return {
+    result = {
         "variant": variant,
         "maximum_hold_hours": hold,
         "entry_delay_hours": entry_delay,
@@ -355,6 +375,13 @@ def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, int
         "ai": report(model_fills, model_daily),
         "ai_stress": report(model_fills, model_daily, stress=True),
     }
+    if volume_check:
+        result["stronger_volume"] = {
+            "minimum_relative_volume": AUDIT_MIN_RELATIVE_VOLUME,
+            "rules": report(volume_fills, volume_daily),
+            "stress": report(volume_fills, volume_daily, stress=True),
+        }
+    return result
 
 
 def utc(stamp):
@@ -373,6 +400,8 @@ def main():
     parser.add_argument("--variant", choices=("hourly", "swing"), default="hourly")
     parser.add_argument("--entry-delay-hours", type=int, choices=range(0, 25), default=0)
     parser.add_argument("--intraday", action="store_true", help="Use noon through midnight PKT close times")
+    parser.add_argument("--volume-check", action="store_true",
+                        help="Compare a preset 1.4x-volume filter on the same held-out windows")
     args = parser.parse_args()
     if not all(valid_symbol(symbol) for symbol in args.symbols):
         parser.error("invalid symbol")
@@ -401,7 +430,8 @@ def main():
                     raise ValueError(f"incomplete funding history for {symbol}")
         result = evaluate(data, rates, ContextBook(args.context),
                           args.cost_bps / 10_000, args.stress_bps / 10_000,
-                          args.variant, args.entry_delay_hours, args.intraday)
+                          args.variant, args.entry_delay_hours, args.intraday,
+                          args.volume_check)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"Backtest: {error}\n")
     print(json.dumps(result, indent=2))
