@@ -1,0 +1,53 @@
+name: Intraday USD-M Paper Scanner
+
+on:
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: Verify public market data without starting a paper scan
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths: [.github/workflows/intraday-paper.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intraday-usdm-paper-state
+  cancel-in-progress: false
+
+jobs:
+  paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: intraday_state/paper.sqlite
+          key: intraday-paper-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: intraday-paper-v1-
+      - name: Install WebSocket client
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check 'websockets==16.0'
+      - name: Capture hourly candles or verify the market connection
+        env:
+          CHECK_ONLY: ${{ inputs.check_only }}
+          RUN_EVENT: ${{ github.event_name }}
+        run: |
+          mkdir -p intraday_state
+          if [ "$RUN_EVENT" = push ] || [ "$CHECK_ONLY" = true ]; then
+            .venv/bin/python intraday_paper.py --check
+          else
+            .venv/bin/python intraday_paper.py
+          fi
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        if: always() && hashFiles('intraday_state/paper.sqlite') != ''
+        with:
+          path: intraday_state/paper.sqlite
+          key: intraday-paper-v1-${{ github.run_id }}-${{ github.run_attempt }}
