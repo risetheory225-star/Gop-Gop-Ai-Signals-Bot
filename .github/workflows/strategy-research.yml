@@ -2,9 +2,6 @@ name: Strategy Research
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: [.github/workflows/strategy-research.yml]
 
 permissions:
   contents: read
@@ -19,7 +16,7 @@ jobs:
           persist-credentials: false
       - name: Validate Python and rank archived BTC and ETH
         run: |
-          python3 -m py_compile crypto_scanner.py strategy_scanner.py
+          python3 -m py_compile crypto_scanner.py strategy_scanner.py live_scanner.py
           python3 strategy_scanner.py rank
   live-feed-check:
     runs-on: ubuntu-latest
