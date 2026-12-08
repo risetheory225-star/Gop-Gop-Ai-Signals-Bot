@@ -17,10 +17,10 @@ from live_scanner import (
     GROUP_SIZE, MARKET, connect_db, discover_symbols, paper_report, paper_snapshot,
     parse_closed, probe, settle_paper,
 )
-from strategy_scanner import WARMUP, ContextBook, intraday_session_day
-from walk_forward import DAY
+from strategy_scanner import ContextBook, intraday_session_day
+from walk_forward import DAY, SWING_LOOKBACK
 
-BACKFILL_SYMBOLS = 72
+BACKFILL_SYMBOLS = 36
 CONNECTION_LEAD_SECONDS = 35
 CLOSE_GRACE_SECONDS = 75
 
@@ -72,7 +72,7 @@ async def collect_hour(symbols, target):
 
 
 def backfill_plan(db, symbols, target):
-    oldest = target - (WARMUP + 1) * HOUR
+    oldest = target - SWING_LOOKBACK * HOUR
     last_completed_day = (target - HOUR) // DAY * DAY - DAY
     days = range(oldest // DAY * DAY, last_completed_day + 1, DAY)
     offset = (target // HOUR * BACKFILL_SYMBOLS) % len(symbols)
@@ -128,11 +128,13 @@ async def run(args):
                                                        backfill(db, symbols, target))
         with db:
             db.executemany("INSERT OR IGNORE INTO hourly_candle VALUES (?,?,?,?,?,?,?)", live_rows)
-            db.execute("DELETE FROM hourly_candle WHERE timestamp<?", (target - 168 * HOUR,))
-        settle_paper(db, target, "hourly")
+            db.execute("DELETE FROM hourly_candle WHERE timestamp<?",
+                       (target - (SWING_LOOKBACK + 48) * HOUR,))
+        settle_paper(db, target, "rolling_swing")
         session = intraday_session_day(target)
         report = {
             "mode": "forward paper only",
+            "strategy": "rolling_swing",
             "candle_close_utc": iso(target),
             "market_symbols": len(symbols),
             "closed_candles_received": len(live_rows),
@@ -144,7 +146,7 @@ async def run(args):
         elif not live_rows:
             report["status"] = "no_live_closed_candles"
         else:
-            result = paper_snapshot(db, symbols, target, ContextBook(), "intraday", session)
+            result = paper_snapshot(db, symbols, target, ContextBook(), "rolling_swing", session)
             report["status"] = "paper_ranked" if result is not None else "already_ranked"
             if result is not None:
                 report["session_pkt_day"] = session.isoformat()
