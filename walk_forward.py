@@ -13,7 +13,7 @@ from pathlib import Path
 
 from crypto_scanner import Candle, HOUR, HOLD, Setup, contiguous, metrics, read_candles, simulate, valid_symbol
 from strategy_scanner import (
-    DAILY_CAP, WARMUP, Candidate, ContextBook, find_candidate, pakistan_day,
+    DAILY_CAP, WARMUP, Candidate, ContextBook, find_candidate, intraday_session_day, pakistan_day,
 )
 
 DAY = 24 * HOUR
@@ -179,13 +179,15 @@ def funding_cost(bars, candidate, exit_idx, funding, entry_delay=0):
     return cost
 
 
-def observations(data, rates, context, friction, stress, variant, hold, entry_delay):
+def observations(data, rates, context, friction, stress, variant, hold, entry_delay, intraday=False):
     setup_detector = swing_at if variant == "swing" else setup_at
     warmup = SWING_LOOKBACK if variant == "swing" else WARMUP
     rows = []
     for symbol, bars in data.items():
         funding = rates.get(symbol)
         for index in range(warmup, len(bars) - hold - entry_delay):
+            if intraday and intraday_session_day(bars[index].timestamp + HOUR) is None:
+                continue
             selected = setup_detector(symbol, bars, index, context)
             if selected is None:
                 continue
@@ -245,7 +247,7 @@ def ridge(training, penalty=0.06):
     return [row[-1] for row in matrix]
 
 
-def replay(rows, estimate, cutoff):
+def replay(rows, estimate, cutoff, session_key=pakistan_day):
     by_time = defaultdict(list)
     for row in rows:
         predicted = estimate(row)
@@ -255,7 +257,7 @@ def replay(rows, estimate, cutoff):
     active = {}
     fills = []
     for time, ranked in sorted(by_time.items()):
-        day = daily[pakistan_day(time)]
+        day = daily[session_key(time)]
         for _, row in sorted(ranked, key=lambda item: (-item[0], item[1].candidate.symbol)):
             symbol = row.candidate.symbol
             if len(day) >= DAILY_CAP:
@@ -278,10 +280,10 @@ def report(fills, daily, stress=False):
     return outcome
 
 
-def select_threshold(validation, estimate):
+def select_threshold(validation, estimate, session_key=pakistan_day):
     choices = []
     for cutoff in THRESHOLDS:
-        fills, _ = replay(validation, estimate, cutoff)
+        fills, _ = replay(validation, estimate, cutoff, session_key)
         normal = sum(row.net for row in fills)
         stress = sum(row.stress_net for row in fills)
         if len(fills) >= MIN_CALIBRATION_TRADES and normal > 0 and stress > 0:
@@ -289,10 +291,11 @@ def select_threshold(validation, estimate):
     return max(choices)[1] if choices else None
 
 
-def evaluate(data, rates, context, friction, stress, variant, entry_delay=0):
+def evaluate(data, rates, context, friction, stress, variant, entry_delay=0, intraday=False):
     hold = SWING_HOLD if variant == "swing" else HOLD
     buffer = (hold + entry_delay) * HOUR
-    rows = observations(data, rates, context, friction, stress, variant, hold, entry_delay)
+    rows = observations(data, rates, context, friction, stress, variant, hold, entry_delay, intraday)
+    session_key = intraday_session_day if intraday else pakistan_day
     start = max(bars[0].timestamp for bars in data.values())
     end = min(bars[-1].timestamp for bars in data.values()) + HOUR
     test = start + (365 + 60) * DAY
@@ -315,12 +318,12 @@ def evaluate(data, rates, context, friction, stress, variant, entry_delay=0):
             def estimate(row):
                 return dot(weights, (1.0, *row.features))
 
-            cutoff = select_threshold(validation, estimate)
+            cutoff = select_threshold(validation, estimate, session_key)
             if cutoff is not None:
-                fills, daily = replay(evaluation, estimate, cutoff)
+                fills, daily = replay(evaluation, estimate, cutoff, session_key)
                 model_fills.extend(fills)
                 model_daily.extend(daily)
-        fills, daily = replay(evaluation, lambda row: row.candidate.rule_score, 0.60)
+        fills, daily = replay(evaluation, lambda row: row.candidate.rule_score, 0.60, session_key)
         baseline_fills.extend(fills)
         baseline_daily.extend(daily)
         folds.append({
@@ -342,6 +345,7 @@ def evaluate(data, rates, context, friction, stress, variant, entry_delay=0):
         "cost_bps_per_side": round(friction * 10_000, 3),
         "stress_cost_bps_per_side": round(stress * 10_000, 3),
         "daily_zone": "Asia/Karachi",
+        "intraday_noon_to_midnight": intraday,
         "folds": folds,
         "rules": report(baseline_fills, baseline_daily),
         "rules_stress": report(baseline_fills, baseline_daily, stress=True),
@@ -365,6 +369,7 @@ def main():
     parser.add_argument("--stress-bps", type=float, default=12)
     parser.add_argument("--variant", choices=("hourly", "swing"), default="hourly")
     parser.add_argument("--entry-delay-hours", type=int, choices=range(0, 25), default=0)
+    parser.add_argument("--intraday", action="store_true", help="Use noon through midnight PKT close times")
     args = parser.parse_args()
     if not all(valid_symbol(symbol) for symbol in args.symbols):
         parser.error("invalid symbol")
@@ -393,7 +398,7 @@ def main():
                     raise ValueError(f"incomplete funding history for {symbol}")
         result = evaluate(data, rates, ContextBook(args.context),
                           args.cost_bps / 10_000, args.stress_bps / 10_000,
-                          args.variant, args.entry_delay_hours)
+                          args.variant, args.entry_delay_hours, args.intraday)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"Backtest: {error}\n")
     print(json.dumps(result, indent=2))
