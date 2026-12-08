@@ -7,9 +7,6 @@ on:
         description: Verify public market data without starting a paper scan
         type: boolean
         default: true
-  push:
-    branches: [main]
-    paths: [.github/workflows/intraday-paper.yml]
   schedule:
     - cron: '43 * * * *'
 
@@ -41,19 +38,16 @@ jobs:
       - name: Capture hourly candles or verify the market connection
         env:
           CHECK_ONLY: ${{ inputs.check_only }}
-          RUN_EVENT: ${{ github.event_name }}
           XAUUSD_DATA_API_KEY: ${{ secrets.XAUUSD_DATA_API_KEY }}
         run: |
           mkdir -p intraday_state
-          if [ "$RUN_EVENT" = push ]; then
-            .venv/bin/python intraday_paper.py --warm-gold
-          elif [ "$CHECK_ONLY" = true ]; then
+          if [ "$CHECK_ONLY" = true ]; then
             .venv/bin/python intraday_paper.py --check
           else
             .venv/bin/python intraday_paper.py
           fi
       - name: Send paper updates to Telegram
-        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && github.event_name != 'push' && inputs.check_only != true }}
+        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && inputs.check_only != true }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_PAIR_CODE: ${{ secrets.TELEGRAM_PAIR_CODE }}
