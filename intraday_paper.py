@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import os
 import time
 import urllib.parse
 import zipfile
@@ -14,11 +15,12 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from crypto_scanner import HOUR, archived_candles
 from live_scanner import (
-    GROUP_SIZE, MARKET, connect_db, discover_symbols, paper_report, paper_snapshot,
+    COIN_M_MARKET, GROUP_SIZE, MARKET, connect_db, discover_symbols, paper_report, paper_snapshot,
     parse_closed, probe, settle_paper,
 )
 from strategy_scanner import ContextBook, intraday_session_day
 from walk_forward import AUDIT_MIN_RELATIVE_VOLUME, DAY, SWING_LOOKBACK
+from gold_spot import spot_status
 
 BACKFILL_SYMBOLS = 36
 CONNECTION_LEAD_SECONDS = 35
@@ -29,7 +31,7 @@ def iso(stamp):
     return datetime.fromtimestamp(stamp / 1000, timezone.utc).isoformat()
 
 
-async def collect_group(symbols, target):
+async def collect_group(market, symbols, target):
     streams = "/".join(
         urllib.parse.quote(f"{symbol.lower()}@kline_1h", safe="@") for symbol in symbols
     )
@@ -43,7 +45,7 @@ async def collect_group(symbols, target):
             break
         try:
             async with asyncio.timeout(remaining):
-                async with connect(f"{MARKET}/stream?streams={streams}", open_timeout=12,
+                async with connect(f"{market}/stream?streams={streams}", open_timeout=12,
                                    close_timeout=2) as socket:
                     async for message in socket:
                         row = parse_closed(message)
@@ -62,12 +64,15 @@ async def collect_group(symbols, target):
     return list(rows.values())
 
 
-async def collect_hour(symbols, target):
+async def collect_hour(markets, target):
     lead = target / 1000 - CONNECTION_LEAD_SECONDS - time.time()
     if lead > 0:
         await asyncio.sleep(lead)
-    groups = (symbols[i:i + GROUP_SIZE] for i in range(0, len(symbols), GROUP_SIZE))
-    received = await asyncio.gather(*(collect_group(group, target) for group in groups))
+    groups = (
+        (market, symbols[i:i + GROUP_SIZE])
+        for market, symbols in markets.items() for i in range(0, len(symbols), GROUP_SIZE)
+    )
+    received = await asyncio.gather(*(collect_group(market, group, target) for market, group in groups))
     return [row for shard in received for row in shard]
 
 
@@ -111,12 +116,41 @@ async def backfill(db, symbols, target):
     return sum(map(len, results))
 
 
+async def market_universe():
+    feeds = (MARKET, COIN_M_MARKET)
+    results = await asyncio.gather(discover_symbols(MARKET, expected=False),
+                                   discover_symbols(COIN_M_MARKET, expected=True),
+                                   return_exceptions=True)
+    markets = {}
+    errors = {}
+    for market, result in zip(feeds, results):
+        if isinstance(result, Exception):
+            errors[market] = type(result).__name__
+        else:
+            markets[market] = result
+    if not markets:
+        raise RuntimeError("Both Binance futures feeds were unavailable")
+    return markets, errors
+
+
 async def run(args):
-    symbols = await discover_symbols()
+    markets, errors = await market_universe()
+    symbols = sorted({symbol for group in markets.values() for symbol in group})
+    counts = {"usd_m": len(markets.get(MARKET, [])),
+              "coin_m": len(markets.get(COIN_M_MARKET, []))}
+    gold_key = os.environ.get("XAUUSD_DATA_API_KEY", "")
     if args.check:
-        seen = await probe(["BTCUSDT", "ETHUSDT"])
-        print(json.dumps({"mode": "connectivity check", "market_symbols": len(symbols),
-                          "streams_verified": seen}))
+        usd = [symbol for symbol in ("BTCUSDT", "ETHUSDT", "XAUUSDT")
+               if symbol in markets.get(MARKET, [])]
+        coin = [symbol for symbol in ("BTCUSD_PERP", "ETHUSD_PERP")
+                if symbol in markets.get(COIN_M_MARKET, [])]
+        checks = [(MARKET, usd), (COIN_M_MARKET, coin)]
+        seen = await asyncio.gather(*(probe(group, market) for market, group in checks if group),
+                                    return_exceptions=True)
+        print(json.dumps({"mode": "connectivity check", "market_symbols": counts, "feed_errors": errors,
+                          "streams_verified": [symbol for result in seen if isinstance(result, list)
+                                               for symbol in result],
+                          "xauusd_spot": await asyncio.to_thread(spot_status, gold_key)}))
         return
     now = int(time.time() * 1000)
     target = (now // HOUR + 1) * HOUR
@@ -124,8 +158,10 @@ async def run(args):
         print(json.dumps({"status": "outside_hour_close_window", "observed_at_utc": iso(now)}))
         return
     with closing(connect_db(args.db)) as db:
-        live_rows, archived_count = await asyncio.gather(collect_hour(symbols, target),
-                                                       backfill(db, symbols, target))
+        live_rows, archived_count, spot = await asyncio.gather(
+            collect_hour(markets, target), backfill(db, symbols, target),
+            asyncio.to_thread(spot_status, gold_key),
+        )
         with db:
             db.executemany("INSERT OR IGNORE INTO hourly_candle VALUES (?,?,?,?,?,?,?)", live_rows)
             db.execute("DELETE FROM hourly_candle WHERE timestamp<?",
@@ -137,7 +173,9 @@ async def run(args):
             "strategy": "rolling_swing",
             "minimum_relative_volume": AUDIT_MIN_RELATIVE_VOLUME,
             "candle_close_utc": iso(target),
-            "market_symbols": len(symbols),
+            "market_symbols": counts,
+            "feed_errors": errors,
+            "xauusd_spot": spot,
             "closed_candles_received": len(live_rows),
             "hourly_archive_rows_loaded": archived_count,
             "paper": paper_report(db),
@@ -164,7 +202,7 @@ def main():
     args = parser.parse_args()
     try:
         asyncio.run(run(args))
-    except (OSError, TimeoutError, InvalidStatus, ValueError) as error:
+    except (OSError, TimeoutError, InvalidStatus, ValueError, RuntimeError) as error:
         parser.exit(1, f"Intraday paper startup: {error}\n")
 
 
