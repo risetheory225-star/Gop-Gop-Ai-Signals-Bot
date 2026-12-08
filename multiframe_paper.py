@@ -9,6 +9,7 @@ import sqlite3
 import statistics
 import time
 import zipfile
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlencode
@@ -210,6 +211,9 @@ def settle(db, symbol, bar):
             else:
                 entry = bar.open
 
+        if state == "open" and (min(entry, stop) <= 0 or side * (entry - stop) <= 0
+                                or (coin_m_symbol(symbol) and 1 / entry == 1 / stop)):
+            state, exit_reason = "invalid_risk", "invalid_entry_stop_distance"
         if state == "open":
             maximum_hold = MAX_HOLD if intraday else 4 * BASE[source] * count
             expiry = (filled if slot is not None else planned) + maximum_hold
@@ -270,17 +274,22 @@ def average_range(bars):
                             for prev, bar in zip(bars, bars[1:]))
 
 
-def structure_plan(symbol, bars, contexts):
+def structure_plan(symbol, bars, contexts, stats=None):
+    def reject(reason):
+        if stats is not None:
+            stats[reason] += 1
+        return None
+
     current, history = bars[-1], bars[:-1]
     atr = average_range(history)
     if atr <= 0:
-        return
+        return reject("flat_candles")
     nearby = contexts.get("30m") or contexts.get("1h")
     if not nearby:
-        return
+        return reject("missing_30m_and_1h")
     intraday_range = average_range(nearby)
     if intraday_range <= 0:
-        return
+        return reject("flat_context")
     previous_liquidity = history[-9:-3]
     sweeps = bars[-3:]
     swept_low = min(bar.low for bar in sweeps)
@@ -290,20 +299,20 @@ def structure_plan(symbol, bars, contexts):
     bullish = swept_low < floor < current.close
     bearish = swept_high > ceiling > current.close
     if bullish == bearish:
-        return
+        return reject("no_clear_liquidity_sweep")
     side = 1 if bullish else -1
     if side * (current.close - current.open) < 0.15 * atr:
-        return
+        return reject("weak_reclaim")
     trend_votes = []
     for series in contexts.values():
         drift = statistics.fmean(bar.close for bar in series[-2:]) - statistics.fmean(bar.close for bar in series)
         trend_votes.append(side * drift > 0)
     if not trend_votes or sum(trend_votes) * 2 <= len(trend_votes):
-        return
+        return reject("trend_disagreement")
     volume = statistics.fmean(bar.volume for bar in history)
     relative = current.volume / volume if volume else 0
     if relative < 1.1:
-        return
+        return reject("weak_volume")
 
     zones = []
     blocks = []
@@ -336,6 +345,7 @@ def structure_plan(symbol, bars, contexts):
     levels = sorted(liquidity, reverse=side < 0)
 
     best = None
+    retest_zones = 0
     for low, high, label in [*(z + ("FVG",) for z in zones), *(z + ("OB",) for z in blocks)]:
         if not (high < reference if side == 1 else low > reference):
             continue
@@ -344,6 +354,7 @@ def structure_plan(symbol, bars, contexts):
         # Use the nearer half of the zone. Far-away zones are unlikely retests.
         if not 0 < side * (reference - near) <= 0.85 * intraday_range:
             continue
+        retest_zones += 1
         low, high = sorted((near, mid))
         boundary = min(structure, low) if side == 1 else max(structure, high)
         stop = boundary - side * stop_buffer
@@ -373,15 +384,25 @@ def structure_plan(symbol, bars, contexts):
         plan = (side, low, high, stop, tp1, tp2, score, relative, factors)
         if best is None or score > best[6]:
             best = plan
+    if best is None:
+        return reject("targets_or_costs" if retest_zones else "no_nearby_retest_zone")
     return best
 
 
-def rank_close(db, symbol, frame, end, context):
+def rank_close(db, symbol, frame, end, context, stats=None, *, record=True):
     base, count = FORMATS[frame]
     if end % (BASE[base] * count):
         return
+    if stats is not None:
+        stats["frame_closes"] += 1
     bars = frame_history(db, symbol, frame, end, LOOKBACK)
-    if not bars or context.at(symbol, end)[2]:
+    if not bars:
+        if stats is not None:
+            stats["missing_candles"] += 1
+        return
+    if context.at(symbol, end)[2]:
+        if stats is not None:
+            stats["event_block"] += 1
         return
     # Fully closed candles only. Any available daily context votes alongside
     # the intraday trend, with at least one 30m or 1h series required.
@@ -389,13 +410,21 @@ def rank_close(db, symbol, frame, end, context):
                 if (series := frame_history(db, symbol, item, end, 6))}
     if frame in ("30m", "1h"):
         contexts[frame] = bars[-6:]
-    plan = structure_plan(symbol, bars, contexts)
-    if plan is not None and plan[6] >= MIN_SCORE:
+    plan = structure_plan(symbol, bars, contexts, stats)
+    if plan is None:
+        return
+    if plan[6] < MIN_SCORE:
+        if stats is not None:
+            stats["score_below_threshold"] += 1
+        return
+    if stats is not None:
+        stats["qualified"] += 1
+    if record:
         db.execute("""INSERT OR IGNORE INTO mtf_intraday_candidate VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                    (end, symbol, frame, *plan))
 
 
-def ingest(db, item, frames, context):
+def ingest(db, item, frames, context, stats=None):
     symbol, base, bar = item
     end = bar.timestamp + BASE[base]
     with db:
@@ -408,7 +437,7 @@ def ingest(db, item, frames, context):
             return
         for frame in frames:
             if FORMATS[frame][0] == base:
-                rank_close(db, symbol, frame, end, context)
+                rank_close(db, symbol, frame, end, context, stats)
         keep = SEED_LIMIT[base] + 60
         db.execute("DELETE FROM mtf_candle WHERE symbol=? AND frame=? AND opened<?",
                    (symbol, base, end - keep * BASE[base]))
@@ -437,7 +466,7 @@ async def check_markets(markets):
     return sorted(s for group in found for s in group)
 
 
-async def stream_market(db, market, symbols, frames, context):
+async def stream_market(db, market, symbols, frames, context, stats):
     # Minute bars are also needed to model entry and exit timing.
     bases = sorted({"1m", *(FORMATS[frame][0] for frame in frames)})
     stream = subscriptions(symbols, bases)
@@ -450,8 +479,10 @@ async def stream_market(db, market, symbols, frames, context):
                 async for message in socket:
                     item = parse_event(message)
                     if item:
-                        ingest(db, item, frames, context)
                         symbol, base, bar = item
+                        counters = stats["gold" if symbol == "XAUUSDT" else "other_futures"]
+                        counters[f"received_{base}"] += 1
+                        ingest(db, item, frames, context, counters)
                         if base == "1m" and symbol in unverified:
                             unverified.remove(symbol)
                             print(f"Live 1m candle received for {symbol} ({pkt(bar.timestamp + MINUTE)}).", flush=True)
@@ -573,6 +604,32 @@ async def deliver(db, path, token, pair):
         await asyncio.sleep(3)
 
 
+async def report_scan(db, stats):
+    while True:
+        await asyncio.sleep(65)
+        now = time.time_ns() // 1_000_000
+        slot = (now + PKT_OFFSET) // ALERT_WINDOW
+        reserved = db.execute("SELECT 1 FROM mtf_alert WHERE slot=?", (slot,)).fetchone()
+        print(json.dumps({"scan_diagnostics": True, "slot_reserved": bool(reserved),
+                          "gold": dict(stats["gold"]), "other_futures": dict(stats["other_futures"])}), flush=True)
+        for counters in stats.values():
+            counters.clear()
+
+
+def audit_last_close(db, symbols, frames, context):
+    now = time.time_ns() // 1_000_000 - RANK_DELAY
+    for frame in (f for f in ("5m", "30m") if f in frames):
+        base, count = FORMATS[frame]
+        duration = BASE[base] * count
+        end = now // duration * duration
+        gold, others = Counter(), Counter()
+        for symbol in symbols:
+            rank_close(db, symbol, frame, end, context,
+                       gold if symbol == "XAUUSDT" else others, record=False)
+        print(json.dumps({"closed_candle_audit": frame, "closed_pkt": pkt(end),
+                          "gold": dict(gold), "other_futures": dict(others)}), flush=True)
+
+
 async def run(args):
     if args.check:
         markets, errors = await market_universe()
@@ -592,14 +649,17 @@ async def run(args):
         while True:
             markets, errors = await market_universe()
             symbols = sorted({symbol for names in markets.values() for symbol in names})
+            audit_last_close(db, symbols, args.frames, context)
             print(json.dumps({"available_symbols":len(symbols),"feed_errors":errors,
                               "timeframes":list(args.frames),"spot_gold_included":False}),flush=True)
+            stats = {"gold": Counter(), "other_futures": Counter()}
             try:
                 async with asyncio.timeout(6 * 3600):
                     async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(report_scan(db, stats))
                         for market, names in markets.items():
                             for start in range(0,len(names),32):
-                                tasks.create_task(stream_market(db,market,names[start:start+32],args.frames,context))
+                                tasks.create_task(stream_market(db,market,names[start:start+32],args.frames,context,stats))
                         if args.rest_seed:
                             tasks.create_task(backfill(db,symbols,args.frames))
                         tasks.create_task(deliver(db,args.db,token,pair))
