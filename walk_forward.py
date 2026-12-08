@@ -128,14 +128,14 @@ def swing_at(symbol, bars, index, context, rolling=False):
     return swing_daily(symbol, days, index, context, require_utc_close=not rolling)
 
 
-def swing_daily(symbol, days, index, context, require_utc_close=True):
+def swing_daily(symbol, days, index, context, require_utc_close=True, period=DAY):
     if len(days) != SWING_LOOKBACK // 24 or any(
-        end.timestamp - start.timestamp != DAY for start, end in zip(days, days[1:])
+        end.timestamp - start.timestamp != period for start, end in zip(days, days[1:])
     ):
         return None
     current = days[-1]
-    stamp = current.timestamp + DAY
-    if require_utc_close and stamp % DAY:
+    stamp = current.timestamp + period
+    if require_utc_close and stamp % period:
         return None
     atr = statistics.fmean(
         max(day.high, previous.close) - min(day.low, previous.close)

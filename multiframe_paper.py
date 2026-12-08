@@ -1,0 +1,355 @@
+"""Always-on closed-candle Futures paper scanner. Python 3.11+, websockets 16."""
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import sqlite3
+import time
+from contextlib import closing
+from urllib.parse import quote, urlencode
+from urllib.request import urlopen
+
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from crypto_scanner import HOUR, Candle, coin_m_symbol
+from intraday_paper import market_universe
+from live_scanner import COIN_M_MARKET, MARKET, PAPER_COST_BPS
+from paper_telegram import market_label, message_batches, pkt, telegram
+from strategy_scanner import ContextBook, rank_candidates
+from walk_forward import AUDIT_MIN_RELATIVE_VOLUME, DAY, RELATIVE_VOLUME_INDEX, swing_daily
+
+MINUTE = 60_000
+WEEK = 7 * DAY
+MONDAY = 4 * DAY  # 1970-01-05 00:00 UTC
+BASE = {"1m": MINUTE, "1h": HOUR, "1d": DAY}
+FORMATS = {
+    "1m": ("1m", 1), "2m": ("1m", 2), "5m": ("1m", 5),
+    "10m": ("1m", 10), "15m": ("1m", 15), "30m": ("1m", 30),
+    "1h": ("1h", 1), "2h": ("1h", 2), "3h": ("1h", 3),
+    "4h": ("1h", 4), "6h": ("1h", 6), "1d": ("1d", 1),
+    "1w": ("1d", 7),
+}
+LOOKBACK = 12
+SEED_LIMIT = {"1m": 390, "1h": 90, "1d": 98}
+
+
+def open_db(path):
+    db = sqlite3.connect(path)
+    db.executescript("""
+        PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=NORMAL;
+        CREATE TABLE IF NOT EXISTS mtf_candle (
+            symbol TEXT NOT NULL, frame TEXT NOT NULL, opened INTEGER NOT NULL,
+            open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL,
+            close REAL NOT NULL, volume REAL NOT NULL,
+            PRIMARY KEY(symbol,frame,opened)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS mtf_signal (
+            symbol TEXT NOT NULL, frame TEXT NOT NULL, closed INTEGER NOT NULL,
+            side INTEGER NOT NULL, stop REAL NOT NULL, entry REAL,
+            updated INTEGER, state TEXT NOT NULL DEFAULT 'pending',
+            outcome_r REAL, PRIMARY KEY(symbol,frame,closed)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS mtf_active
+            ON mtf_signal(symbol,frame) WHERE state IN ('pending','open');
+        CREATE TABLE IF NOT EXISTS mtf_outbox (id TEXT PRIMARY KEY, body TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
+    """)
+    return db
+
+
+def parse_event(message):
+    packet = json.loads(message)
+    event = packet.get("data", packet)
+    if event.get("e") != "kline":
+        return None
+    k = event.get("k", {})
+    frame = k.get("i")
+    if frame not in BASE or k.get("x") is not True:
+        return None
+    opened = int(k["t"])
+    if opened % BASE[frame] or int(k["T"]) != opened + BASE[frame] - 1:
+        return None
+    candle = Candle(opened, *(float(k[key]) for key in ("o", "h", "l", "c", "v")))
+    if (not all(math.isfinite(v) for v in (candle.open, candle.high, candle.low, candle.close, candle.volume))
+            or candle.low <= 0 or candle.volume < 0
+            or not candle.low <= min(candle.open,candle.close) <= max(candle.open,candle.close) <= candle.high):
+        return None
+    return event["s"], frame, candle
+
+
+def save_bar(db, symbol, frame, bar):
+    return db.execute("INSERT OR IGNORE INTO mtf_candle VALUES (?,?,?,?,?,?,?,?)",
+                      (symbol, frame, bar.timestamp, bar.open, bar.high, bar.low, bar.close,
+                       bar.volume)).rowcount
+
+
+def aggregate(db, symbol, base, count, close):
+    period = BASE[base] * count
+    start = close - period
+    rows = db.execute("""
+        SELECT opened,open,high,low,close,volume FROM mtf_candle
+        WHERE symbol=? AND frame=? AND opened>=? AND opened<? ORDER BY opened
+    """, (symbol, base, start, close)).fetchall()
+    if [row[0] for row in rows] != list(range(start, close, BASE[base])):
+        return None
+    return Candle(start, rows[0][1], max(r[2] for r in rows), min(r[3] for r in rows),
+                  rows[-1][4], sum(r[5] for r in rows))
+
+
+def queue(db, key, body):
+    db.execute("INSERT OR IGNORE INTO mtf_outbox(id,body) VALUES (?,?)", (key, body))
+
+
+def trade_r(symbol, side, entry, stop, exit_price):
+    cost = PAPER_COST_BPS / 10_000
+    if coin_m_symbol(symbol):
+        return (side * (1 / entry - 1 / exit_price) - cost * (1 / entry + 1 / exit_price)) / abs(1 / entry - 1 / stop)
+    return (side * (exit_price - entry) - cost * (entry + exit_price)) / abs(entry - stop)
+
+
+def settle(db, symbol, bar):
+    active = db.execute("""
+        SELECT frame,closed,side,stop,entry,updated FROM mtf_signal
+        WHERE symbol=? AND state IN ('pending','open')
+    """, (symbol,)).fetchall()
+    for frame, closed, side, stop, entry, updated in active:
+        planned = closed + MINUTE
+        if bar.timestamp < planned or (updated is not None and bar.timestamp <= updated):
+            continue
+        source, count = FORMATS[frame]
+        expiry = planned + 4 * BASE[source] * count
+        outcome, state = None, "open"
+        if ((entry is None and bar.timestamp != planned)
+                or (updated is not None and bar.timestamp != updated + MINUTE)):
+            state = "data_gap"
+        elif entry is None:
+            if side * (bar.open - stop) <= 0:
+                state = "no_fill"
+            else:
+                entry = bar.open
+
+        if state == "open":
+            target = entry + 2 * side * abs(entry - stop)
+            hit_stop = bar.low <= stop if side > 0 else bar.high >= stop
+            hit_target = bar.high >= target if side > 0 else bar.low <= target
+            if hit_stop:
+                outcome = trade_r(symbol, side, entry, stop,
+                                  min(stop, bar.open) if side > 0 else max(stop, bar.open))
+            elif hit_target:
+                outcome = trade_r(symbol, side, entry, stop, target)
+            elif bar.timestamp + MINUTE >= expiry:
+                outcome = trade_r(symbol, side, entry, stop, bar.close)
+            if outcome is not None:
+                state = "closed"
+        db.execute("""
+            UPDATE mtf_signal SET state=?, entry=?, updated=?, outcome_r=?
+            WHERE symbol=? AND frame=? AND closed=?
+        """, (state, entry, bar.timestamp, outcome, symbol, frame, closed))
+        if state != "open":
+            status = f"{outcome:+.2f}R after estimated costs, before funding" if outcome is not None else state
+            queue(db, f"result:{symbol}:{frame}:{closed}",
+                  f"PAPER RESULT | {market_label(symbol)} | {frame}\n"
+                  f"{pkt(bar.timestamp + MINUTE)}\n{status}")
+
+
+def rank_close(db, symbol, frame, end, context):
+    base, count = FORMATS[frame]
+    duration = BASE[base] * count
+    anchor = MONDAY if duration == WEEK else 0
+    if (end - anchor) % duration:
+        return
+    if db.execute("""
+        SELECT 1 FROM mtf_signal WHERE symbol=? AND frame=? AND state IN ('pending','open')
+    """, (symbol, frame)).fetchone():
+        return
+    aggregates = [aggregate(db, symbol, base, count, close)
+                  for close in range(end - (LOOKBACK - 1) * duration, end + duration, duration)]
+    if any(bar is None for bar in aggregates):
+        return
+    found = swing_daily(symbol, aggregates, LOOKBACK - 1, context, require_utc_close=False, period=duration)
+    if found is None:
+        return
+    candidate, _ = found
+    if (candidate.stop <= 0
+            or candidate.features[RELATIVE_VOLUME_INDEX] < AUDIT_MIN_RELATIVE_VOLUME / 2
+            or not rank_candidates([candidate])):
+        return
+    inserted = db.execute("""
+        INSERT OR IGNORE INTO mtf_signal(symbol,frame,closed,side,stop) VALUES (?,?,?,?,?)
+    """, (symbol, frame, end, candidate.side, candidate.stop)).rowcount
+    if inserted:
+        direction = "LONG" if candidate.side > 0 else "SHORT"
+        queue(db, f"setup:{symbol}:{frame}:{end}",
+              f"PAPER SETUP | {market_label(symbol)} | {frame} | {direction}\n"
+              f"Closed: {pkt(end)}\n"
+              f"Reference: {candidate.close:g} | Stop: {candidate.stop:g}\n"
+              f"Paper entry from {pkt(end + MINUTE)} | Target: 2R from fill\n"
+              "Research signal. No live order.")
+
+
+def ingest(db, item, frames, context):
+    symbol, base, bar = item
+    end = bar.timestamp + BASE[base]
+    with db:
+        if not save_bar(db, symbol, base, bar):
+            return
+        if base == "1m":
+            settle(db, symbol, bar)
+        # Recover history silently. Only a current closed candle can start a paper setup.
+        if not 0 <= int(time.time() * 1000) - end < MINUTE:
+            return
+        for frame in frames:
+            if FORMATS[frame][0] == base:
+                rank_close(db, symbol, frame, end, context)
+        keep = SEED_LIMIT[base] + 60
+        db.execute("DELETE FROM mtf_candle WHERE symbol=? AND frame=? AND opened<?",
+                   (symbol, base, end - keep * BASE[base]))
+
+
+def subscriptions(symbols, bases):
+    return "/".join(quote(f"{symbol.lower()}@kline_{base}", safe="@")
+                    for symbol in symbols for base in bases)
+
+
+async def check_markets(markets):
+    async def sample(market, symbols):
+        seen = set()
+        stream = subscriptions(symbols, ["1m"])
+        async with connect(f"{market}/stream?streams={stream}", open_timeout=12, close_timeout=2) as socket:
+            async with asyncio.timeout(85):
+                while len(seen) < len(symbols):
+                    item = parse_event(await socket.recv())
+                    if item and item[0] in symbols:
+                        seen.add(item[0])
+        return sorted(seen)
+    selected = [(m, [s for s in (("BTCUSDT","XAUUSDT") if m == MARKET else ("BTCUSD_PERP",))
+                     if s in names]) for m, names in markets.items()]
+    selected = [(market, symbols) for market, symbols in selected if symbols]
+    found = await asyncio.gather(*(sample(m,s) for m,s in selected))
+    return sorted(s for group in found for s in group)
+
+
+async def stream_market(db, market, symbols, frames, context):
+    # Minute bars are also needed to model entry and exit timing.
+    bases = sorted({"1m", *(FORMATS[frame][0] for frame in frames)})
+    stream = subscriptions(symbols, bases)
+    delay = 2
+    while True:
+        try:
+            async with connect(f"{market}/stream?streams={stream}", open_timeout=12, close_timeout=2) as socket:
+                delay = 2
+                async for message in socket:
+                    item = parse_event(message)
+                    if item:
+                        ingest(db, item, frames, context)
+        except InvalidStatus as error:
+            code = error.response.status_code
+            if code in {401,403,451}:
+                raise RuntimeError(f"public Futures stream unavailable (HTTP {code})") from None
+            print(f"Feed reconnecting after HTTP {code}.", flush=True)
+        except (TimeoutError, OSError, ConnectionClosed):
+            print("Feed interrupted. Reconnecting.", flush=True)
+        await asyncio.sleep(delay)
+        delay = min(60, delay * 2)
+
+
+def recent_bars(symbol, base, cutoff):
+    coin = coin_m_symbol(symbol)
+    endpoint = "https://dapi.binance.com/dapi/v1/klines" if coin else "https://fapi.binance.com/fapi/v1/klines"
+    params = urlencode({"symbol":symbol,"interval":base,"limit":SEED_LIMIT[base],"endTime":cutoff-1})
+    with urlopen(f"{endpoint}?{params}", timeout=15) as reply:
+        rows = json.load(reply)
+    return [Candle(int(row[0]),*map(float,row[1:6])) for row in rows if int(row[6]) < cutoff]
+
+
+async def backfill(db, symbols, frames):
+    cutoff = int(time.time() * 1000)
+    bases = sorted({"1m", *(FORMATS[frame][0] for frame in frames)})
+    # Serial calls keep seed request bursts bounded across the full universe.
+    # Immutable closed bars are inserted without generating historical notifications.
+    for symbol in symbols:
+        for base in bases:
+            await asyncio.sleep(.28)
+            try:
+                bars = await asyncio.to_thread(recent_bars, symbol, base, cutoff)
+            except OSError as error:
+                status = getattr(error, "code", None)
+                if status in {401,403,429,451}:
+                    print(f"REST seed paused (HTTP {status}); retaining received closed candles.", flush=True)
+                    return
+                continue
+            with db:
+                for bar in bars:
+                    save_bar(db,symbol,base,bar)
+
+
+async def deliver(db, token, group):
+    chat = await asyncio.to_thread(telegram,token,"getChat",chat_id=group)
+    if chat.get("type") not in {"group","supergroup"}:
+        raise RuntimeError("Telegram destination must be an authorized group")
+    while True:
+        queued = db.execute("SELECT id,body FROM mtf_outbox WHERE sent=0 ORDER BY rowid").fetchall()
+        for ids, message in message_batches(queued):
+            try:
+                await asyncio.to_thread(telegram,token,"sendMessage",chat_id=group,text=message)
+            except RuntimeError:
+                print("Telegram group delivery paused; outgoing messages remain queued.",flush=True)
+                break
+            with db:
+                db.executemany("UPDATE mtf_outbox SET sent=1 WHERE id=?",((key,) for key in ids))
+            await asyncio.sleep(1.1)
+        await asyncio.sleep(3)
+
+
+async def run(args):
+    if args.check:
+        markets, errors = await market_universe()
+        verified = await check_markets(markets)
+        print(json.dumps({"available_symbols":sum(map(len,markets.values())),
+                          "feed_errors":errors,"timeframes":list(args.frames),
+                          "verified_live_closed_1m":verified}),flush=True)
+        if not {"BTCUSDT","BTCUSD_PERP","XAUUSDT"} <= set(verified):
+            raise RuntimeError("One or more requested verification streams were unavailable")
+        return
+    token = os.environ.get("TELEGRAM_BOT_TOKEN","")
+    group = os.environ.get("TELEGRAM_GROUP_CHAT_ID","")
+    if not token or not group.startswith("-") or not group[1:].isdigit():
+        raise RuntimeError("Set the Telegram bot token and authorized group chat ID on the worker")
+    with closing(open_db(args.db)) as db:
+        context = ContextBook()
+        while True:
+            markets, errors = await market_universe()
+            symbols = sorted({symbol for names in markets.values() for symbol in names})
+            print(json.dumps({"available_symbols":len(symbols),"feed_errors":errors,
+                              "timeframes":list(args.frames),"spot_gold_included":False}),flush=True)
+            try:
+                async with asyncio.timeout(6 * 3600):
+                    async with asyncio.TaskGroup() as tasks:
+                        for market, names in markets.items():
+                            for start in range(0,len(names),32):
+                                tasks.create_task(stream_market(db,market,names[start:start+32],args.frames,context))
+                        if args.rest_seed:
+                            tasks.create_task(backfill(db,symbols,args.frames))
+                        tasks.create_task(deliver(db,token,group))
+            except TimeoutError:
+                # Refresh contract listings without discarding the state or outbox.
+                continue
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db",default="multiframe_paper.sqlite")
+    parser.add_argument("--frames",nargs="+",choices=tuple(FORMATS),default=tuple(FORMATS))
+    parser.add_argument("--rest-seed",action="store_true")
+    parser.add_argument("--check",action="store_true")
+    try:
+        asyncio.run(run(parser.parse_args()))
+    except (OSError,ValueError,RuntimeError) as error:
+        parser.exit(1,f"Multi-timeframe worker: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
