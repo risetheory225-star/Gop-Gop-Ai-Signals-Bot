@@ -35,6 +35,9 @@ MAX_HOLD = 6 * HOUR
 MIN_SCORE = 0.65
 SIDE_COST = PAPER_COST_BPS / 10_000
 FIB_RETRACE = (0.50, 0.618)
+TARGET_MOVE = (0.05, 0.10)
+STOP_MOVE = (0.02, 0.03)
+PROFILE_TOLERANCE = 1e-10
 BASE = {"1m": MINUTE, "1h": HOUR, "1d": DAY}
 FORMATS = {
     "1m": ("1m", 1), "2m": ("1m", 2), "3m": ("1m", 3), "5m": ("1m", 5),
@@ -135,6 +138,19 @@ def acceptable_fill(symbol, side, entry, stop, tp1, tp2):
             and trade_r(symbol, side, entry, stop, tp2) >= 1.25)
 
 
+def in_move_band(value, limits):
+    return limits[0] - PROFILE_TOLERANCE <= value <= limits[1] + PROFILE_TOLERANCE
+
+
+def requested_move_profile(side, low, high, stop, tp1, tp2):
+    return (side in (-1, 1) and 0 < low <= high and min(stop, tp1, tp2) > 0
+            and side * (tp2 - tp1) > 0
+            and all(in_move_band(side * (entry - stop) / entry, STOP_MOVE)
+                    and in_move_band(side * (tp1 - entry) / entry, TARGET_MOVE)
+                    and in_move_band(side * (tp2 - entry) / entry, TARGET_MOVE)
+                    for entry in (low, high)))
+
+
 def select_alert(db, now):
     slot = (now + PKT_OFFSET) // ALERT_WINDOW
     cutoff = (now - RANK_DELAY) // MINUTE * MINUTE
@@ -142,13 +158,14 @@ def select_alert(db, now):
         db.execute("DELETE FROM mtf_intraday_candidate WHERE closed < ?", (cutoff,))
         if db.execute("SELECT 1 FROM mtf_alert WHERE slot=?", (slot,)).fetchone():
             return
-        candidate = db.execute("""
+        candidates = db.execute("""
             SELECT c.symbol,c.frame,c.closed,c.side,c.low,c.high,c.stop,c.tp1,c.tp2,c.factors
             FROM mtf_intraday_candidate c WHERE c.closed=? AND NOT EXISTS (
                 SELECT 1 FROM mtf_alert a JOIN mtf_signal s USING(symbol,frame,closed)
                 WHERE a.symbol=c.symbol AND s.state IN ('pending','open')
-            ) ORDER BY c.score DESC,c.relative_volume DESC,c.symbol,c.frame LIMIT 1
-        """, (cutoff,)).fetchone()
+            ) ORDER BY c.score DESC,c.relative_volume DESC,c.symbol,c.frame
+        """, (cutoff,))
+        candidate = next((row for row in candidates if requested_move_profile(*row[3:9])), None)
         if candidate is None:
             return
         symbol, frame, closed, side, low, high, stop, tp1, tp2, factors = candidate
@@ -163,7 +180,8 @@ def select_alert(db, now):
               f"Entry on retest: {low:.10g} – {high:.10g}\n"
               f"Stop loss: {stop:.10g}\nTP1: {tp1:.10g} | TP2: {tp2:.10g}\n"
               f"Entry valid until {pkt(expires)}. No chase if the zone is missed.\n"
-              f"Planned hold: 2–6h. Stop or target can close it sooner.\n"
+              f"Target price moves: 5–10%. Stop distance: 2–3%.\n"
+              f"Planned hold: 3–6h. Stop or target can close it sooner.\n"
               f"Setup: {factors}\n"
               "Paper only. No live order.")
 
@@ -392,11 +410,18 @@ def structure_plan(symbol, bars, contexts, stats=None):
         fib_zones += 1
         zone_edge = zone_low if side == 1 else zone_high
         stop = structural_stop(side, structure, zone_edge, contexts, atr, intraday_range)
+        nearest_entry = low if side == 1 else high
+        minimum_stop = nearest_entry * (1 - side * STOP_MOVE[0])
+        stop = min(stop, minimum_stop) if side == 1 else max(stop, minimum_stop)
+        if stop <= 0 or any(not in_move_band(side * (e - stop) / e, STOP_MOVE) for e in (low, high)):
+            continue
         has_overlap = any(a <= high and b >= low for a, b in (blocks if label == "FVG" else zones))
         tp1 = tp2 = None
         for level in levels:
             target = level - side * 0.05 * intraday_range
             if not 1.25 * intraday_range <= side * (target - near) <= 4.5 * intraday_range:
+                continue
+            if any(not in_move_band(side * (target - e) / e, TARGET_MOVE) for e in (low, high)):
                 continue
             if min(low, high, stop, target) <= 0 or any(side * (entry - stop) <= 0 for entry in (low, high)):
                 continue
@@ -405,6 +430,7 @@ def structure_plan(symbol, bars, contexts, stats=None):
                 tp1 = target
             elif (tp1 is not None and side * (target - near) >= 2 * intraday_range
                   and side * (target - tp1) >= 0.25 * intraday_range
+                  and requested_move_profile(side, low, high, stop, tp1, target)
                   and all(acceptable_fill(symbol, side, entry, stop, tp1, target) for entry in (low, high))):
                 tp2 = target
                 break
@@ -618,16 +644,17 @@ async def deliver(db, path, token, pair):
             print(f"Telegram pairing pending: {error}", flush=True)
             await asyncio.sleep(30)
     print("Telegram private chat verified.", flush=True)
-    print(f"5m–1D intraday paper alerts enabled: up to {DAILY_LIMIT} per Pakistan day; result messages disabled.", flush=True)
+    print(f"5m–1D intraday paper alerts enabled: 5–10% TP, 2–3% stop; up to {DAILY_LIMIT} per Pakistan day.", flush=True)
     while True:
         now = time.time_ns() // 1_000_000
         select_alert(db, now)
         slot = (now + PKT_OFFSET) // ALERT_WINDOW
-        queued = db.execute("""SELECT o.id,o.body FROM mtf_alert a JOIN mtf_outbox o
-                               ON o.id='intraday:' || a.slot WHERE a.slot=? AND o.sent=0
+        queued = db.execute("""SELECT o.id,o.body,s.side,a.low,a.high,s.stop,a.tp1,a.tp2
+                               FROM mtf_alert a JOIN mtf_outbox o ON o.id='intraday:' || a.slot
+                               JOIN mtf_signal s USING(symbol,frame,closed) WHERE a.slot=? AND o.sent=0
                                AND a.expires > ?""", (slot, now + MINUTE)).fetchone()
-        if queued:
-            key, message = queued
+        if queued and requested_move_profile(*queued[2:]):
+            key, message = queued[:2]
             try:
                 await asyncio.to_thread(telegram, token, "sendMessage", chat_id=chat_id, text=message)
             except RuntimeError:
